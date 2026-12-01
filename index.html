@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111418">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="책 스캔">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+  <title>책 스캔</title>
+</head>
+<body>
+  <!-- 문서 목록 -->
+  <section id="home" class="screen active">
+    <header class="bar">
+      <h1>책 스캔</h1>
+      <button id="btnSettings" class="icon" aria-label="설정">⚙︎</button>
+    </header>
+    <div id="installHint" class="hint" hidden>
+      Safari 아래쪽 <b>공유 버튼</b> → <b>홈 화면에 추가</b>를 누르면 앱처럼 전체 화면으로 열립니다.
+    </div>
+    <ul id="docList" class="doc-list"></ul>
+    <p id="emptyHome" class="empty">아직 스캔한 문서가 없습니다.<br>아래 버튼으로 시작하세요.</p>
+    <div class="fab-row">
+      <label class="btn ghost">앨범에서<input id="fileImport" type="file" accept="image/*" multiple hidden></label>
+      <button id="btnNewScan" class="btn primary big">새 스캔</button>
+    </div>
+  </section>
+
+  <!-- 카메라 -->
+  <section id="camera" class="screen dark">
+    <div class="cam-stage">
+      <video id="video" playsinline muted autoplay></video>
+      <canvas id="overlay"></canvas>
+      <div id="flash"></div>
+      <div id="camMsg" class="cam-msg"></div>
+    </div>
+    <div class="cam-top">
+      <button id="camClose" class="icon light" aria-label="닫기">✕</button>
+      <div class="seg" id="layoutSeg" role="radiogroup" aria-label="쪽 배치">
+        <button data-v="single" role="radio">한 쪽</button>
+        <button data-v="spread" role="radio">펼친 두 쪽</button>
+      </div>
+      <button id="torch" class="icon light" aria-label="플래시" hidden>⚡︎</button>
+    </div>
+    <div class="cam-bottom">
+      <button id="camDone" class="thumb-btn" aria-label="촬영 끝내기"><img id="lastThumb" alt=""><span id="shotCount">0</span></button>
+      <button id="shutter" class="shutter" aria-label="촬영"><svg viewBox="0 0 80 80"><circle id="autoRing" cx="40" cy="40" r="36"/></svg></button>
+      <div class="cam-side">
+        <button id="autoBtn" class="chip">자동 촬영</button>
+        <label class="chip">사진 앱<input id="fileCapture" type="file" accept="image/*" capture="environment" hidden></label>
+      </div>
+    </div>
+    <div id="camRes" class="cam-res"></div>
+  </section>
+
+  <!-- 모서리 맞추기 -->
+  <section id="edit" class="screen dark">
+    <header class="bar dark">
+      <button id="editCancel" class="text light">취소</button>
+      <span class="bar-title">모서리 맞추기</span>
+      <button id="editOk" class="text accent">다음</button>
+    </header>
+    <div id="editorHost" class="editor-host"></div>
+    <div class="edit-tools">
+      <div class="seg" id="editLayout" role="radiogroup" aria-label="쪽 배치">
+        <button data-v="single" role="radio">한 쪽</button>
+        <button data-v="spread" role="radio">펼친 두 쪽</button>
+      </div>
+      <label class="toggle"><input id="editDewarp" type="checkbox"> 휜 쪽 펴기</label>
+      <button id="editAI" class="chip">AI로 다시 찾기</button>
+      <button id="editFull" class="chip">전체</button>
+    </div>
+  </section>
+
+  <!-- 두 쪽 나누기 -->
+  <section id="split" class="screen dark">
+    <header class="bar dark">
+      <button id="splitBack" class="text light">뒤로</button>
+      <span class="bar-title">가운데 선 맞추기</span>
+      <button id="splitOk" class="text accent">완료</button>
+    </header>
+    <div id="splitStage" class="split-stage">
+      <canvas id="splitCanvas"></canvas>
+      <div id="splitLine"><span></span></div>
+    </div>
+    <p class="split-help">선을 좌우로 끌어 두 쪽이 갈리는 곳에 맞추세요.</p>
+  </section>
+
+  <!-- 문서 보기 -->
+  <section id="doc" class="screen">
+    <header class="bar">
+      <button id="docBack" class="text">‹ 목록</button>
+      <input id="docTitle" class="title-input" aria-label="문서 이름">
+      <button id="docMenu" class="icon" aria-label="문서 메뉴">⋯</button>
+    </header>
+    <div id="docBusy" class="doc-busy" hidden></div>
+    <ol id="pageGrid" class="page-grid"></ol>
+    <div class="doc-actions">
+      <button id="docAdd" class="btn ghost">＋ 이어서 스캔</button>
+      <button id="docPdf" class="btn primary">PDF 내보내기</button>
+    </div>
+  </section>
+
+  <!-- 쪽 보기 -->
+  <section id="page" class="screen dark">
+    <header class="bar dark">
+      <button id="pageBack" class="text light">‹ 문서</button>
+      <span id="pageNo" class="bar-title"></span>
+      <button id="pageDelete" class="text danger">삭제</button>
+    </header>
+    <div class="page-view"><img id="pageImg" alt="스캔한 쪽"></div>
+    <div class="filters" id="filterRow"></div>
+    <div class="page-tools">
+      <button id="pagePrev" class="chip">◀</button>
+      <button id="pageRotate" class="chip">↻ 회전</button>
+      <button id="pageRecrop" class="chip">다시 자르기</button>
+      <button id="pageMoveL" class="chip" title="앞으로 옮기기">⇤</button>
+      <button id="pageMoveR" class="chip" title="뒤로 옮기기">⇥</button>
+      <button id="pageNext" class="chip">▶</button>
+    </div>
+  </section>
+
+  <!-- 설정 -->
+  <dialog id="settingsDlg">
+    <form method="dialog">
+      <h2>설정</h2>
+      <label>새 쪽 기본 필터
+        <select id="setFilter"></select>
+      </label>
+      <label class="toggle"><input id="setReview" type="checkbox"> 셔터로 찍은 뒤 모서리 확인하기</label>
+      <label class="toggle"><input id="setDewarp" type="checkbox"> 휜 쪽 펴기 기본으로 켜기</label>
+      <label>PDF 쪽 크기
+        <select id="setPdfSize">
+          <option value="image">사진 비율 그대로</option>
+          <option value="a4">A4에 맞추기</option>
+        </select>
+      </label>
+      <p class="small">사진과 문서는 이 기기의 브라우저 저장소에만 있고, 어디로도 보내지 않습니다. Safari 방문 기록을 지우면 함께 지워질 수 있으니 다 만든 PDF는 파일 앱이나 굿노트에 저장해 두세요.</p>
+      <p class="small" id="storageInfo"></p>
+      <menu><button class="btn primary" value="ok">닫기</button></menu>
+    </form>
+  </dialog>
+
+  <dialog id="docMenuDlg">
+    <form method="dialog">
+      <button class="btn block" value="images">사진으로 저장 / 공유</button>
+      <button class="btn block" value="reverse">쪽 순서 뒤집기</button>
+      <button class="btn block danger" value="delete">문서 삭제</button>
+      <button class="btn block ghost" value="cancel">닫기</button>
+    </form>
+  </dialog>
+
+  <div id="busy" hidden><div class="spinner"></div><p id="busyMsg">처리 중…</p></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="vendor/jspdf/jspdf.umd.min.js" defer></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

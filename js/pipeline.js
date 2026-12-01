@@ -1,0 +1,157 @@
+// 사진 한 장(shot)을 쪽 이미지로 만드는 과정. 종이 찾기·원근 보정은 scanic, 나머지는 book.js / enhance.js.
+import { Scanner, extractDocument } from '../vendor/scanic/scanic.js';
+import { applyFilter } from './enhance.js';
+import { findSpine, splitAt, cropImage, expandVertical, detectPageEdges, dewarpByEdges, quadCheck } from './book.js';
+export { guessLayout, quadCheck } from './book.js';
+
+export const ML_BASE = new URL('../vendor/scanic-ml/', import.meta.url).href;
+export const EXPAND = 0.05; // 휜 쪽 펴기 때 위아래로 더 잘라 오는 비율
+const MAX_SIDE = 3200; // 쪽 이미지 긴 변 상한(책 한 쪽 기준 300dpi 남짓)
+const MAX_SRC_PIXELS = 16e6; // iOS 캔버스 한도(16.7M 화소) 아래로
+
+const scanner = new Scanner();
+
+export function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+}
+
+export async function loadCanvas(blob) {
+  const bmp = await createImageBitmap(blob);
+  const s = Math.min(1, Math.sqrt(MAX_SRC_PIXELS / (bmp.width * bmp.height)));
+  const c = makeCanvas(Math.round(bmp.width * s), Math.round(bmp.height * s));
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close?.();
+  c.scaled = s < 1;
+  return c;
+}
+
+export function toBlob(canvas, q = 0.9) {
+  return new Promise((res, rej) => canvas.toBlob(b => (b ? res(b) : rej(new Error('이미지 저장 실패'))), 'image/jpeg', q));
+}
+
+export function imageToCanvas(img) {
+  const c = makeCanvas(img.width, img.height);
+  const data = img instanceof ImageData ? img : new ImageData(img.data, img.width, img.height);
+  c.getContext('2d').putImageData(data, 0, 0);
+  return c;
+}
+
+function readImage(canvas) {
+  return canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
+}
+
+function limit(canvas, maxSide) {
+  const s = Math.min(1, maxSide / Math.max(canvas.width, canvas.height));
+  if (s === 1) return canvas;
+  const c = makeCanvas(Math.round(canvas.width * s), Math.round(canvas.height * s));
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(canvas, 0, 0, c.width, c.height);
+  return c;
+}
+
+export async function detect(source, { ml = false, dim = 1000 } = {}) {
+  const opts = ml
+    ? { mode: 'detect', detector: 'ml', ml: { assetBaseUrl: ML_BASE } }
+    : { mode: 'detect', maxProcessingDimension: dim };
+  const r = await scanner.scan(source, opts);
+  if (!r.success || !r.corners) return null;
+  return { corners: r.corners, confidence: r.confidence ?? 0 };
+}
+
+// 찍은 사진은 AI 모델(scanic DocCornerNet)로 먼저 찾는다. 시험 사진에서 기본 검출은 확신도 0.92를 내고도
+// 휜 책의 모서리를 100px 넘게 틀렸고, AI 모델은 20px 안쪽이었다. 모델을 못 쓰면 기본 검출로 돌아간다.
+// 둘 다 모양 검사(quadCheck)를 통과하지 못하면 null을 돌려준다. 그때 화면은 사진 거의 전체를 잡아 두고
+// 사용자가 모서리를 끌어 맞추게 한다(책에 바짝 대고 찍어 종이가 화면을 꽉 채운 경우도 이쪽이 맞다).
+export async function detectBest(source) {
+  const w = source.width, h = source.height;
+  const good = r => r && r.confidence >= 0.4 && quadCheck(r.corners, w, h).ok;
+  try {
+    const m = await detect(source, { ml: true });
+    if (good(m)) return { ...m, by: 'ml' };
+  } catch (e) { console.warn('ml', e); }
+  try {
+    const c = await detect(source);
+    if (good(c)) return { ...c, by: 'classical' };
+  } catch (e) { console.warn('classical', e); }
+  return null;
+}
+
+export function defaultCorners(w, h, inset = 0.06) {
+  const x0 = w * inset, x1 = w * (1 - inset), y0 = h * inset, y1 = h * (1 - inset);
+  return { topLeft: { x: x0, y: y0 }, topRight: { x: x1, y: y0 }, bottomRight: { x: x1, y: y1 }, bottomLeft: { x: x0, y: y1 } };
+}
+
+export function scaleCorners(c, s) {
+  const f = p => ({ x: p.x * s, y: p.y * s });
+  return { topLeft: f(c.topLeft), topRight: f(c.topRight), bottomRight: f(c.bottomRight), bottomLeft: f(c.bottomLeft) };
+}
+
+async function extract(src, corners) {
+  const r = await extractDocument(src, corners, { output: 'canvas' });
+  if (!r.success || !r.output) throw new Error('잘라내기에 실패했습니다');
+  return limit(r.output, MAX_SIDE);
+}
+
+// 두 쪽 나누기 화면에 보여 줄 펼친 면과 자동으로 찾은 제본선 위치(가로 비율).
+export async function spreadPreview(shot) {
+  const src = await loadCanvas(shot.blob);
+  const ext = await extract(src, shot.corners);
+  const spine = findSpine(readImage(ext));
+  return { canvas: ext, ratio: spine.ratio, confidence: spine.confidence };
+}
+
+// shot → [{side, image}] (필터 적용 전 바탕 이미지)
+export async function buildBases(shot) {
+  const src = await loadCanvas(shot.blob);
+  const quad = shot.dewarp ? expandVertical(shot.corners, EXPAND) : shot.corners;
+  const ext = await extract(src, quad);
+  const img = readImage(ext);
+  let parts;
+  if (shot.layout === 'spread') {
+    const ratio = shot.spine ?? findSpine(img).ratio;
+    const [l, r] = splitAt(img, ratio * img.width);
+    // 제본선 바로 옆 그림자 띠(쪽 너비의 2%)는 잘라 낸다.
+    const gutter = im => Math.round(im.width * 0.02);
+    parts = [
+      { side: 'left', image: cropImage(l, 0, 0, l.width - gutter(l), l.height) },
+      { side: 'right', image: cropImage(r, gutter(r), 0, r.width - gutter(r), r.height) },
+    ];
+  } else {
+    parts = [{ side: 'full', image: img }];
+  }
+  if (shot.dewarp) {
+    for (const p of parts) {
+      const e = detectPageEdges(p.image, EXPAND);
+      p.image = dewarpByEdges(p.image, e.top, e.bottom);
+    }
+  }
+  return parts;
+}
+
+// 바탕 이미지에 회전과 필터를 얹어 최종 쪽과 미리보기를 만든다.
+export async function renderPage(page) {
+  const bmp = await createImageBitmap(page.base);
+  const rot = ((page.rotate || 0) % 360 + 360) % 360;
+  const swap = rot === 90 || rot === 270;
+  const c = makeCanvas(swap ? bmp.height : bmp.width, swap ? bmp.width : bmp.height);
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate((rot * Math.PI) / 180);
+  ctx.drawImage(bmp, -bmp.width / 2, -bmp.height / 2);
+  bmp.close?.();
+  if (page.filter !== 'original') {
+    const data = ctx.getImageData(0, 0, c.width, c.height);
+    applyFilter(data, page.filter);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.putImageData(data, 0, 0);
+  }
+  page.out = await toBlob(c, 0.88);
+  page.thumb = await toBlob(limit(c, 360), 0.8);
+  page.w = c.width;
+  page.h = c.height;
+  return page;
+}
