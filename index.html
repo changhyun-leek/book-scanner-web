@@ -125,6 +125,7 @@
       <button id="pagePrev" class="chip">◀</button>
       <button id="pageRotate" class="chip">↻ 회전</button>
       <button id="pageRecrop" class="chip">다시 자르기</button>
+      <button id="pageText" class="chip" title="이 쪽의 글자 읽기(OCR)">글자</button>
       <button id="pageMoveL" class="chip" title="앞으로 옮기기">⇤</button>
       <button id="pageMoveR" class="chip" title="뒤로 옮기기">⇥</button>
       <button id="pageNext" class="chip">▶</button>
@@ -142,6 +143,9 @@
       <label class="toggle"><input id="setAutoStart" type="checkbox"> 카메라를 열면 자동 촬영 켜기</label>
       <label class="toggle"><input id="setSound" type="checkbox"> 찍을 때 소리 내기</label>
       <label class="toggle"><input id="setDewarp" type="checkbox"> 휜 쪽 펴기 기본으로 켜기</label>
+      <label>글자 읽기(OCR) 언어
+        <select id="setOcrLang"></select>
+      </label>
       <label>PDF 쪽 크기
         <select id="setPdfSize">
           <option value="image">사진 비율 그대로</option>
@@ -156,6 +160,7 @@
 
   <dialog id="docMenuDlg">
     <form method="dialog">
+      <button class="btn block" value="ocr">글자 추출 (모든 쪽, OCR)</button>
       <button class="btn block" value="filterAll">모든 쪽 필터 바꾸기</button>
       <button class="btn block" value="images">사진으로 저장 / 공유</button>
       <button class="btn block" value="reverse">쪽 순서 뒤집기</button>
@@ -173,7 +178,21 @@
     </form>
   </dialog>
 
-  <div id="busy" hidden><div class="spinner"></div><p id="busyMsg">처리 중…</p></div>
+  <dialog id="textDlg" class="text-dlg">
+    <form method="dialog">
+      <h2 id="textTitle">읽은 글자</h2>
+      <p class="small" id="textInfo"></p>
+      <label class="toggle"><input id="textPages" type="checkbox" checked> 쪽 번호 넣기</label>
+      <textarea id="textOut" spellcheck="false" aria-label="읽은 글자(고칠 수 있음)"></textarea>
+      <menu>
+        <button class="btn ghost" value="close">닫기</button>
+        <button class="btn ghost" type="button" id="textSave">파일로</button>
+        <button class="btn primary" type="button" id="textCopy">복사</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <div id="busy" hidden><div class="spinner"></div><p id="busyMsg">처리 중…</p><button id="busyCancel" class="btn ghost light" type="button" hidden>그만두기</button></div>
   <div id="toast" role="status" aria-live="polite"></div>
 
   <script src="vendor/jspdf/jspdf.umd.min.js" defer></script>

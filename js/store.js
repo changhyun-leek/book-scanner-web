@@ -2,7 +2,8 @@
 // docs: {id, title, created, updated, order:[pageId]}
 // shots: {id, docId, blob, corners, layout:'single'|'spread', spine:number|null, dewarp:boolean,
 //         done?:boolean(처리 끝), reviewing?:boolean(모서리 확인 화면에서 아직 확정 전), skipSides?:string[](지운 반쪽)}
-// pages: {id, docId, shotId, side:'full'|'left'|'right', filter, autoKind?, rotate, base:Blob, out:Blob, thumb:Blob, w, h}
+// pages: {id, docId, shotId, side:'full'|'left'|'right', filter, autoKind?, rotate, base:Blob, out:Blob, thumb:Blob, w, h,
+//         ocr?:{text, conf, lang}(읽은 글자, 그림을 다시 그리면 지운다)}
 
 const DB_NAME = 'bookscan';
 let dbp = null;

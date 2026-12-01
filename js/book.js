@@ -112,6 +112,47 @@ export function quadCheck(c, w, h) {
 
 // 종이 사각형이 가로로 넓으면 펼친 두 쪽으로 본다. 책 한 쪽은 보통 가로/세로 0.6~0.8이라
 // 두 쪽이면 1.2~1.6이 된다. 1.15로 두었다가 세로로 긴 책의 펼친 면(112번, 약 1.1)을 한 쪽으로 오판해 1.0으로 낮췄다.
+// 검출한 사각형의 네 변이 실제 종이 테두리인지 본다: 변을 따라 조금 안쪽과 바깥쪽의 밝기 차이(중앙값)를 잰다.
+// AI 검출은 종이 테두리가 안 보이는 사진(쪽이 화면을 꽉 채운 스캔·캡처)에서 본문 한가운데를 가로지르는 사각형을
+// 확신도 1.0으로 내기도 했다. 그런 변은 안팎이 모두 종이라 차이가 작다.
+// gray: 밝기(0~255) 배열 w×h, c: 같은 좌표계의 모서리. 돌려주는 값: 변마다 [위, 오른쪽, 아래, 왼쪽] 밝기 차이,
+// 변의 바깥이 화면 밖이라 잴 수 없으면 null(종이가 화면 가장자리까지 차 있음).
+export function edgeSupport(gray, w, h, c) {
+  const pts = [c.topLeft, c.topRight, c.bottomRight, c.bottomLeft];
+  const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4, cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
+  const off = Math.max(2, Math.round(Math.min(w, h) * 0.015));
+  const patch = (x, y) => {
+    const xi = Math.round(x), yi = Math.round(y);
+    let s = 0, n = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const xx = xi + dx, yy = yi + dy;
+      if (xx >= 0 && yy >= 0 && xx < w && yy < h) { s += gray[yy * w + xx]; n++; }
+    }
+    return n ? s / n : 0;
+  };
+  const out = [];
+  for (let k = 0; k < 4; k++) {
+    const a = pts[k], b = pts[(k + 1) % 4];
+    let nx = b.y - a.y, ny = -(b.x - a.x);
+    const L = Math.hypot(nx, ny) || 1;
+    nx /= L; ny /= L;
+    if (((a.x + b.x) / 2 - cx) * nx + ((a.y + b.y) / 2 - cy) * ny < 0) { nx = -nx; ny = -ny; } // 바깥쪽을 향하게
+    const diffs = [];
+    let outside = 0, n = 0;
+    for (let t = 0.1; t <= 0.901; t += 0.05) {
+      const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+      const ox = x + nx * off, oy = y + ny * off;
+      n++;
+      if (ox < 1 || oy < 1 || ox > w - 2 || oy > h - 2) { outside++; continue; }
+      diffs.push(Math.abs(patch(x - nx * off, y - ny * off) - patch(ox, oy)));
+    }
+    if (outside > n / 2 || !diffs.length) { out.push(null); continue; }
+    diffs.sort((p, q) => p - q);
+    out.push(diffs[diffs.length >> 1]);
+  }
+  return out;
+}
+
 export function guessLayout(c) {
   const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const w = d(c.topLeft, c.topRight) + d(c.bottomLeft, c.bottomRight);

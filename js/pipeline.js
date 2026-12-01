@@ -1,7 +1,7 @@
 // 사진 한 장(shot)을 쪽 이미지로 만드는 과정. 종이 찾기·원근 보정은 scanic, 나머지는 book.js / enhance.js.
 import { Scanner, extractDocument } from '../vendor/scanic/scanic.js';
 import { applyFilter } from './enhance.js';
-import { findSpine, splitAt, cropImage, expandVertical, detectPageEdges, dewarpByEdges, quadCheck } from './book.js';
+import { findSpine, splitAt, cropImage, expandVertical, detectPageEdges, dewarpByEdges, quadCheck, edgeSupport } from './book.js';
 export { guessLayout, quadCheck } from './book.js';
 
 export const ML_BASE = new URL('../vendor/scanic-ml/', import.meta.url).href;
@@ -75,12 +75,37 @@ export async function detect(source, { ml = false, dim = 1000 } = {}) {
 // 휜 책의 모서리를 100px 넘게 틀렸고, AI 모델은 20px 안쪽이었다. 모델을 못 쓰면 기본 검출로 돌아간다.
 // 둘 다 모양 검사(quadCheck)를 통과하지 못하면 null을 돌려준다. 그때 화면은 사진 거의 전체를 잡아 두고
 // 사용자가 모서리를 끌어 맞추게 한다(책에 바짝 대고 찍어 종이가 화면을 꽉 채운 경우도 이쪽이 맞다).
+// 작은 밝기 그림(긴 변 400px): 검출한 변이 실제 종이 테두리인지 볼 때 쓴다.
+function grayThumb(source) {
+  const s = Math.min(1, 400 / Math.max(source.width, source.height));
+  const c = makeCanvas(Math.max(1, Math.round(source.width * s)), Math.max(1, Math.round(source.height * s)));
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(source, 0, 0, c.width, c.height);
+  const d = g.getImageData(0, 0, c.width, c.height).data;
+  const gray = new Uint8Array(c.width * c.height);
+  for (let i = 0; i < gray.length; i++) gray[i] = (d[i * 4] * 299 + d[i * 4 + 1] * 587 + d[i * 4 + 2] * 114) / 1000;
+  return { gray, w: c.width, h: c.height, s };
+}
+
+// 잴 수 있는 변이 둘 이상인데 모두 안팎 밝기 차이가 거의 없으면(5 미만) 종이 테두리가 아니라고 본다.
+// 실사진 21장의 올바른 검출은 가장 약한 경우에도 한 변이 8 이상이었고, 쪽이 화면을 꽉 채운 합성 쪽에서
+// AI가 본문을 가로질러 잡은 사각형은 모든 변이 1이었다.
+export const EDGE_MIN = 5;
+function weakEdges(r, thumb) {
+  const k = thumb.s;
+  const sc = p => ({ x: p.x * k, y: p.y * k });
+  const c = r.corners;
+  const sup = edgeSupport(thumb.gray, thumb.w, thumb.h, { topLeft: sc(c.topLeft), topRight: sc(c.topRight), bottomRight: sc(c.bottomRight), bottomLeft: sc(c.bottomLeft) });
+  const m = sup.filter(v => v !== null);
+  return m.length >= 2 && Math.max(...m) < EDGE_MIN;
+}
+
 export async function detectBest(source) {
   const w = source.width, h = source.height;
   const good = r => r && r.confidence >= 0.4 && quadCheck(r.corners, w, h).ok;
   try {
     const m = await detect(source, { ml: true });
-    if (good(m)) return { ...m, by: 'ml' };
+    if (good(m) && !weakEdges(m, grayThumb(source))) return { ...m, by: 'ml' };
   } catch (e) { console.warn('ml', e); }
   try {
     const c = await detect(source);
@@ -154,6 +179,7 @@ export async function renderPage(page) {
   ctx.drawImage(bmp, -bmp.width / 2, -bmp.height / 2);
   bmp.close?.();
   page.autoKind = null;
+  page.ocr = null; // 그림이 바뀌면 읽어 둔 글자도 다시 읽어야 한다
   if (page.filter !== 'original') {
     const data = ctx.getImageData(0, 0, c.width, c.height);
     applyFilter(data, page.filter);

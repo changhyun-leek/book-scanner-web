@@ -1,6 +1,7 @@
 import { createCornerEditor } from '../vendor/scanic/scanic.js';
 import * as store from './store.js';
 import { FILTERS, AUTO_KINDS } from './enhance.js';
+import * as ocr from './ocr.js';
 import {
   loadCanvas, toBlob, makeCanvas, detect, detectBest, defaultCorners, grabFrame,
   buildBases, renderPage, spreadPreview, imageToCanvas, guessLayout, quadCheck,
@@ -44,9 +45,16 @@ function toast(msg, ms = 2600) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), ms);
 }
-function busy(msg) {
+// onCancel을 주면 「그만두기」 버튼을 보인다(글자 읽기처럼 오래 걸리는 일).
+function busy(msg, onCancel) {
   $('busy').hidden = !msg;
   if (msg) $('busyMsg').textContent = msg;
+  const b = $('busyCancel');
+  if (!msg) { b.hidden = true; b.onclick = null; return; }
+  if (onCancel !== undefined) {
+    b.hidden = !onCancel;
+    b.onclick = onCancel ? () => { b.hidden = true; $('busyMsg').textContent = '그만두는 중…'; onCancel(); } : null;
+  }
 }
 function url(blob) {
   const u = URL.createObjectURL(blob);
@@ -886,6 +894,111 @@ async function filterAll(f) {
   }
 }
 
+// ---------- 글자 읽기(OCR) ----------
+// 한 쪽을 읽어 page.ocr에 둔다(이미 읽었고 언어가 같으면 다시 읽지 않는다). 읽기는 기기 안에서만 한다.
+class Cancelled extends Error {}
+let ocrCancel = false;
+async function readPage(p, label) {
+  const lang = S.get('ocrLang', 'kor+eng');
+  if (p.ocr && p.ocr.lang === lang) return p.ocr;
+  const r = await ocr.recognize(p.out, {
+    lang,
+    onProgress: m => { const t = ocr.progressText(m); if (t && !ocrCancel) $('busyMsg').textContent = label ? `${label} · ${t}` : t; },
+  });
+  if (ocrCancel) throw new Cancelled();
+  p.ocr = { text: r.text, conf: r.conf, lang };
+  // 읽는 동안 이 쪽이 지워졌거나 다시 그려졌으면 저장하지 않는다(다시 그린 그림과 글이 어긋나지 않게).
+  await store.tx(['pages'], 'readwrite', s => {
+    s.pages.get(p.id).onsuccess = e => {
+      const cur = e.target.result;
+      if (cur && cur.out === p.out) { cur.ocr = p.ocr; s.pages.put(cur); }
+    };
+  });
+  return p.ocr;
+}
+
+function startOcrBusy(msg) {
+  ocrCancel = false;
+  busy(msg, () => { ocrCancel = true; ocr.close(); });
+}
+
+async function readCurrentPage() {
+  const p = state.pages[state.pageIndex];
+  if (!p) return;
+  if (!(p.ocr && p.ocr.lang === S.get('ocrLang', 'kor+eng'))) startOcrBusy('글자를 읽는 중…');
+  try {
+    const r = await readPage(p);
+    busy(null);
+    showText([{ n: state.pageIndex + 1, ...r }], `${state.pageIndex + 1}쪽`);
+  } catch (e) {
+    busy(null);
+    if (!(e instanceof Cancelled) && !ocrCancel) toast('글자를 읽지 못했습니다: ' + e.message, 4500);
+  }
+}
+
+async function readAllPages() {
+  const docId = state.doc.id;
+  startOcrBusy('남은 사진을 처리하는 중…');
+  await jobs.idle();
+  if (state.doc?.id !== docId) return busy(null);
+  await loadPages();
+  const pages = state.pages.slice();
+  const out = [];
+  try {
+    for (let i = 0; i < pages.length; i++) {
+      if (ocrCancel) throw new Cancelled();
+      const label = `${i + 1}/${pages.length}쪽`;
+      $('busyMsg').textContent = `글자를 읽는 중… ${label}`;
+      out.push({ n: i + 1, ...(await readPage(pages[i], label)) });
+    }
+    busy(null);
+    showText(out, state.doc.title);
+  } catch (e) {
+    busy(null);
+    if (e instanceof Cancelled || ocrCancel) {
+      if (out.length) showText(out, state.doc.title, `${pages.length}쪽 중 ${out.length}쪽까지만 읽었습니다. 다시 누르면 읽은 쪽은 건너뜁니다.`);
+    } else toast('글자를 읽지 못했습니다: ' + e.message, 4500);
+  }
+}
+
+let textParts = [], textTitle = '';
+function composeText() {
+  const withNo = $('textPages').checked && textParts.length > 1;
+  return textParts.map(p => (withNo ? `[${p.n}쪽]\n` : '') + (p.text || '(읽은 글자 없음)')).join('\n\n');
+}
+function showText(parts, title, note) {
+  textParts = parts;
+  textTitle = title;
+  $('textTitle').textContent = parts.length > 1 ? `읽은 글자 · 전체 ${parts.length}쪽` : `읽은 글자 · ${title}`;
+  const conf = Math.round(parts.reduce((a, p) => a + (p.conf || 0), 0) / Math.max(1, parts.length));
+  const low = parts.filter(p => (p.conf || 0) < 60).map(p => p.n);
+  $('textInfo').textContent = [
+    note,
+    `엔진 확신도 평균 ${conf}점${low.length ? ` · 낮은 쪽: ${low.slice(0, 8).join(', ')}${low.length > 8 ? '…' : ''}` : ''}.`,
+    '틀린 곳은 여기서 고친 뒤 복사하세요. 흑백(자동) 필터에서 가장 잘 읽힙니다.',
+  ].filter(Boolean).join(' ');
+  $('textPages').closest('label').hidden = parts.length < 2;
+  $('textOut').value = composeText();
+  $('textDlg').showModal();
+}
+async function copyText() {
+  const v = $('textOut').value;
+  try {
+    await navigator.clipboard.writeText(v);
+  } catch {
+    $('textOut').select();
+    document.execCommand('copy');
+  }
+  toast('복사했습니다', 1500);
+}
+async function saveText() {
+  const f = new File([$('textOut').value], safeName(textTitle) + '.txt', { type: 'text/plain' });
+  if (navigator.canShare?.({ files: [f] })) {
+    try { await navigator.share({ files: [f], title: textTitle }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  download(f);
+}
+
 // ---------- 내보내기 ----------
 // iOS는 공유 시트를 사용자의 탭 직후에만 열어 준다. PDF를 만드는 데 시간이 걸리면 그 기회가 지나가므로,
 // 다 만든 뒤 「공유」 버튼을 한 번 더 누르게 한다. 공유가 안 되면 같은 창에서 「파일로 받기」를 쓸 수 있다.
@@ -989,6 +1102,9 @@ function openSettings() {
   $('setSound').checked = S.get('sound', true);
   $('setDewarp').checked = S.get('dewarp', false);
   $('setPdfSize').value = S.get('pdfSize', 'image');
+  const ol = $('setOcrLang');
+  ol.innerHTML = Object.entries(ocr.OCR_LANGS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
+  ol.value = S.get('ocrLang', 'kor+eng');
   navigator.storage?.estimate?.().then(({ usage, quota }) => {
     $('storageInfo').textContent = `저장소 사용량: ${(usage / 1048576).toFixed(0)}MB / 약 ${(quota / 1073741824).toFixed(1)}GB`;
   });
@@ -1020,6 +1136,7 @@ function wire() {
     S.set('sound', $('setSound').checked);
     S.set('dewarp', $('setDewarp').checked);
     S.set('pdfSize', $('setPdfSize').value);
+    S.set('ocrLang', $('setOcrLang').value);
   });
 
   segInit($('layoutSeg'), v => S.set('layout', v));
@@ -1108,6 +1225,7 @@ function wire() {
     const v = $('docMenuDlg').returnValue;
     $('docMenuDlg').returnValue = '';
     if (v === 'images') await exportImages();
+    if (v === 'ocr') await readAllPages();
     if (v === 'filterAll') $('filterDlg').showModal();
     if (v === 'reverse') {
       await store.updateDoc(state.doc.id, d => { d.order.reverse(); });
@@ -1146,6 +1264,10 @@ function wire() {
   $('pagePrev').onclick = () => openPage(state.pageIndex - 1);
   $('pageNext').onclick = () => openPage(state.pageIndex + 1);
   $('pageRotate').onclick = () => rerender(p => { p.rotate = ((p.rotate || 0) + 90) % 360; });
+  $('pageText').onclick = readCurrentPage;
+  $('textCopy').onclick = copyText;
+  $('textSave').onclick = saveText;
+  $('textPages').onchange = () => { $('textOut').value = composeText(); };
   $('pageMoveL').onclick = () => movePage(-1);
   $('pageMoveR').onclick = () => movePage(1);
   $('pageDelete').onclick = deletePage;
@@ -1218,5 +1340,5 @@ async function init() {
   }
 }
 
-window.__bookscan = { TRACE, state, store, cam, jobs, processShot, importFiles, newDoc, openDoc, openEditor, capture }; // 디버깅·시험용
+window.__bookscan = { TRACE, state, store, cam, jobs, processShot, importFiles, newDoc, openDoc, openEditor, capture, readAllPages, readCurrentPage }; // 디버깅·시험용
 init();

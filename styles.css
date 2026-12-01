@@ -151,3 +151,10 @@ dialog menu { margin: 16px 0 0; padding: 0; display: flex; justify-content: flex
   background: rgba(20,20,20,.92); color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 14px; opacity: 0; pointer-events: none;
   transition: opacity .2s, transform .2s; max-width: 90vw; text-align: center; }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* 읽은 글자 창 */
+.text-dlg { width: min(94vw, 640px); }
+.text-dlg textarea { width: 100%; box-sizing: border-box; height: min(52vh, 520px); font-size: 16px; line-height: 1.6; padding: 10px;
+  border: 1px solid var(--line); border-radius: 10px; resize: vertical; font-family: inherit; }
+.text-dlg menu { gap: 8px; flex-wrap: wrap; }
+#busyCancel { color: #fff; border-color: rgba(255,255,255,.5); }
