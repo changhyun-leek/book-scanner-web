@@ -1,28 +1,41 @@
 import { createCornerEditor } from '../vendor/scanic/scanic.js';
 import * as store from './store.js';
-import { FILTERS } from './enhance.js';
+import { FILTERS, AUTO_KINDS } from './enhance.js';
 import {
-  loadCanvas, toBlob, makeCanvas, detect, detectBest, defaultCorners,
-  buildBases, renderPage, spreadPreview, imageToCanvas, guessLayout,
+  loadCanvas, toBlob, makeCanvas, detect, detectBest, defaultCorners, grabFrame,
+  buildBases, renderPage, spreadPreview, imageToCanvas, guessLayout, quadCheck,
 } from './pipeline.js';
+import {
+  AutoShooter, QuadSmoother, PHASE_MSG, alignedDiff, downsampleGray, sharpness, quadDistance, quadPoint, pageSignature,
+} from './autocap.js';
 
 const $ = id => document.getElementById(id);
+const TRACE = new URLSearchParams(location.search).has('trace') ? [] : null; // 시험용: ?trace 로 열면 검사 기록을 남긴다
 const S = store.settings;
 const state = {
   doc: null,
   pages: [],
   pageIndex: 0,
   edit: null,
-  queue: Promise.resolve(),
-  pending: 0,
   urls: [],
 };
+
+// 설정 옮기기: 0.2부터 새 쪽 기본 필터는 '자동'(글자 쪽은 흑백), 배치는 '자동'이다.
+if (S.get('v', 1) < 2) {
+  S.set('filter', 'auto');
+  if (S.get('layout', 'single') === 'single') S.set('layout', 'auto');
+  S.set('v', 2);
+}
 
 // ---------- 공통 ----------
 function show(id) {
   document.querySelectorAll('.screen').forEach(s => s.classList.toggle('active', s.id === id));
-  if (id !== 'camera') stopCamera();
+  if (id !== 'camera') {
+    stopCamera();
+    jobs.wake();
+  }
 }
+const onScreen = id => $(id).classList.contains('active');
 let toastTimer;
 function toast(msg, ms = 2600) {
   const t = $('toast');
@@ -45,11 +58,12 @@ function releaseUrls() {
   state.urls = [];
 }
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 function segSet(seg, v) {
   seg.querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v === v)));
 }
-function segGet(seg) {
-  return seg.querySelector('[aria-checked="true"]')?.dataset.v || 'single';
+function segGet(seg, def = 'single') {
+  return seg.querySelector('[aria-checked="true"]')?.dataset.v || def;
 }
 function segInit(seg, onChange) {
   seg.addEventListener('click', e => {
@@ -66,32 +80,67 @@ function docTitleNow() {
 }
 
 // ---------- 처리 대기열 ----------
-// 사진 처리는 메모리를 많이 쓰므로 한 장씩 차례로 한다.
-function enqueue(label, fn) {
-  state.pending++;
-  updatePending();
-  state.queue = state.queue
-    .then(fn)
-    .catch(err => {
-      console.error(err);
-      toast(`${label}: ${err.message || err}`);
-    })
-    .finally(() => {
-      state.pending--;
+// 사진 → 쪽 처리(원근 보정·필터)는 무거워서 카메라와 같이 돌리면 화면 검사가 멈추고, 그동안 넘긴 쪽을 놓친다.
+// 그래서 카메라 화면에 있는 동안은 처리를 미뤄 두고, 카메라를 닫으면 한 장씩 처리한다.
+const jobs = {
+  list: [],
+  running: false,
+  waiters: [],
+  wakeFn: null,
+  add(shotId) {
+    if (!this.list.includes(shotId)) this.list.push(shotId);
+    updatePending();
+    this.run();
+  },
+  wake() { this.wakeFn?.(); this.wakeFn = null; },
+  idle() {
+    if (!this.running && !this.list.length) return Promise.resolve();
+    return new Promise(r => this.waiters.push(r));
+  },
+  async run() {
+    if (this.running) return;
+    this.running = true;
+    try {
+      while (this.list.length) {
+        if (onScreen('camera')) {
+          await new Promise(r => { this.wakeFn = r; });
+          continue;
+        }
+        const id = this.list[0];
+        try {
+          await processShot(id);
+        } catch (err) {
+          console.error(err);
+          toast(`사진 처리 실패: ${err.message || err}`);
+        }
+        // 처리하는 동안 되돌리기 등으로 목록이 바뀌었을 수 있어 자리 대신 id로 뺀다.
+        const k = this.list.indexOf(id);
+        if (k >= 0) this.list.splice(k, 1);
+        updatePending();
+      }
+    } finally {
+      this.running = false;
       updatePending();
-    });
-  return state.queue;
-}
+      this.waiters.splice(0).forEach(r => r());
+    }
+  },
+};
+const pendingCount = () => jobs.list.length;
 function updatePending() {
+  const n = pendingCount();
   const el = $('docBusy');
-  el.hidden = state.pending === 0;
-  el.textContent = `사진 ${state.pending}장 처리 중… 끝나면 아래에 쪽이 나타납니다.`;
-  $('camMsg').dataset.pending = state.pending;
+  el.hidden = n === 0;
+  el.textContent = `사진 ${n}장 처리 중… 끝나면 아래에 쪽이 나타납니다.`;
+  const cp = $('camPending');
+  cp.hidden = n === 0;
+  cp.textContent = `처리 대기 ${n}장 · 카메라를 닫으면 처리합니다`;
 }
 
-async function processShot(shot) {
+async function processShot(shotId) {
+  const shot = await store.get('shots', shotId);
+  if (!shot || shot.reviewing) return;
   const doc = await store.get('docs', shot.docId);
-  if (!doc) return;
+  if (!doc) { await store.del('shots', shot.id); return; }
   const old = (await store.byDoc('pages', doc.id)).filter(p => p.shotId === shot.id);
   const bySide = Object.fromEntries(old.map(p => [p.side, p]));
   const parts = await buildBases(shot);
@@ -103,27 +152,43 @@ async function processShot(shot) {
       docId: doc.id,
       shotId: shot.id,
       side: part.side,
-      filter: prev?.filter || S.get('filter', 'color'),
+      filter: prev?.filter || S.get('filter', 'auto'),
       rotate: prev?.rotate || 0,
       base: await toBlob(imageToCanvas(part.image), 0.92),
     };
     await renderPage(page);
-    await store.put('pages', page);
-    fresh.push(page.id);
+    fresh.push(page);
   }
-  // 문서의 쪽 순서에서 이 사진의 옛 쪽 자리에 새 쪽을 끼운다(처음이면 맨 뒤).
-  const latest = await store.get('docs', doc.id);
+  // 처리하는 동안 문서나 사진이 지워졌을 수 있다. 쪽 쓰기·옛 쪽 지우기·순서 고치기·완료 표시를 한 트랜잭션에서 하고,
+  // 그 안에서 문서와 사진이 아직 있는지 다시 확인한다.
+  const freshIds = fresh.map(p => p.id);
   const oldIds = old.map(p => p.id);
-  const at = latest.order.findIndex(id => oldIds.includes(id));
-  const order = latest.order.filter(id => !oldIds.includes(id) && !fresh.includes(id));
-  order.splice(at >= 0 ? at : order.length, 0, ...fresh);
-  latest.order = order;
-  latest.updated = Date.now();
-  await store.put('docs', latest);
-  for (const p of old) if (!fresh.includes(p.id)) await store.del('pages', p.id);
-  if (state.doc?.id === doc.id) {
+  const latest = await store.tx(['docs', 'shots', 'pages'], 'readwrite', s => {
+    const box = { value: null };
+    s.docs.get(doc.id).onsuccess = e1 => {
+      const d = e1.target.result;
+      if (!d) return;
+      s.shots.get(shot.id).onsuccess = e2 => {
+        const sh = e2.target.result;
+        if (!sh) return;
+        for (const p of fresh) s.pages.put(p);
+        for (const id of oldIds) if (!freshIds.includes(id)) s.pages.delete(id);
+        // 문서의 쪽 순서에서 이 사진의 옛 쪽 자리에 새 쪽을 끼운다(처음이면 맨 뒤).
+        const at = d.order.findIndex(id => oldIds.includes(id));
+        const order = d.order.filter(id => !oldIds.includes(id) && !freshIds.includes(id));
+        order.splice(at >= 0 ? at : order.length, 0, ...freshIds);
+        d.order = order;
+        d.updated = Date.now();
+        s.docs.put(d);
+        if (fresh.length) { sh.done = true; s.shots.put(sh); } else s.shots.delete(sh.id);
+        box.value = d;
+      };
+    };
+    return box;
+  });
+  if (latest && state.doc?.id === latest.id) {
     state.doc = latest;
-    if ($('doc').classList.contains('active')) await renderDoc();
+    if (onScreen('doc')) await renderDoc();
   }
 }
 
@@ -157,58 +222,117 @@ async function newDoc() {
   return d;
 }
 
+// ---------- 소리 ----------
+// iOS는 사용자가 누른 뒤에만 소리를 낼 수 있어, 첫 탭에서 오디오를 준비해 둔다.
+let audio = null;
+function unlockAudio() {
+  if (audio) return;
+  try {
+    audio = new (window.AudioContext || window.webkitAudioContext)();
+    const b = audio.createBuffer(1, 1, 22050);
+    const src = audio.createBufferSource();
+    src.buffer = b;
+    src.connect(audio.destination);
+    src.start(0);
+  } catch { audio = null; }
+}
+function shutterSound() {
+  navigator.vibrate?.(30);
+  if (!audio || !S.get('sound', true)) return;
+  try {
+    const t = audio.currentTime;
+    const len = Math.round(audio.sampleRate * 0.07);
+    const buf = audio.createBuffer(1, len, audio.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len / 6));
+    const src = audio.createBufferSource();
+    const g = audio.createGain();
+    g.gain.value = 0.35;
+    src.buffer = buf;
+    src.connect(g).connect(audio.destination);
+    src.start(t);
+  } catch {}
+}
+
 // ---------- 카메라 ----------
 const cam = {
-  stream: null, track: null, timer: null, det: null, busy: false, capturing: false,
-  auto: false, armed: true, stableSince: 0, prevSig: null, count: 0, torch: false,
-  small: makeCanvas(1, 1), sigCanvas: makeCanvas(32, 24),
+  stream: null, track: null, gen: 0, running: false, capturing: false, auto: false, torch: false,
+  det: null, rawPrev: null, smoother: new QuadSmoother(), shooter: new AutoShooter(),
+  prevScene: null, lastDetAt: 0, detMs: 150, mlBroken: false, mlReady: false,
+  ana: makeCanvas(1, 1), sharpCv: makeCanvas(128, 128), sigCv: makeCanvas(1, 1),
+  shots: [], // 이번 촬영에서 찍은 사진(되돌리기용): {id, url, scene, sig}
+  phase: 'search',
 };
+
+function effectiveLayout(corners) {
+  const v = segGet($('layoutSeg'), 'auto');
+  if (v !== 'auto') return v;
+  return corners ? guessLayout(corners) : 'single';
+}
 
 async function openCamera(doc) {
   state.doc = doc;
-  cam.count = 0;
-  $('shotCount').textContent = '0';
-  $('lastThumb').removeAttribute('src');
-  segSet($('layoutSeg'), S.get('layout', 'single'));
+  cam.shots.forEach(s => URL.revokeObjectURL(s.url));
+  cam.shots = [];
+  updateShotUi();
+  segSet($('layoutSeg'), S.get('layout', 'auto'));
+  cam.auto = S.get('autoStart', true);
+  $('autoBtn').classList.toggle('on', cam.auto);
+  $('shutter').classList.toggle('auto', cam.auto);
+  cam.shooter.reset();
   show('camera');
   await startCamera();
 }
 
 async function startCamera() {
   if (cam.stream) return;
+  const gen = ++cam.gen;
   const msg = $('camMsg');
   if (!navigator.mediaDevices?.getUserMedia) {
     msg.textContent = '이 브라우저에서는 카메라를 바로 쓸 수 없습니다. 「사진 앱」 버튼을 쓰세요.';
     return;
   }
+  msg.textContent = '카메라를 켜는 중…';
+  let stream;
   try {
-    cam.stream = await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
     });
   } catch (e) {
     console.warn(e);
-    msg.textContent = '카메라 권한이 없습니다. 「사진 앱」 버튼으로 찍을 수 있습니다.';
+    if (gen === cam.gen) msg.textContent = '카메라 권한이 없습니다. 「사진 앱」 버튼으로 찍을 수 있습니다.';
     return;
   }
+  // 권한을 묻는 사이 화면을 떠났거나 다시 켜졌으면 늦게 온 스트림은 바로 끈다.
+  if (gen !== cam.gen || !onScreen('camera') || document.hidden) {
+    stream.getTracks().forEach(t => t.stop());
+    return;
+  }
+  cam.stream = stream;
   const video = $('video');
-  video.srcObject = cam.stream;
-  cam.track = cam.stream.getVideoTracks()[0];
+  video.srcObject = stream;
+  cam.track = stream.getVideoTracks()[0];
   await video.play().catch(() => {});
-  await new Promise(r => (video.readyState >= 2 ? r() : video.addEventListener('loadeddata', r, { once: true })));
+  await Promise.race([
+    new Promise(r => (video.readyState >= 2 ? r() : video.addEventListener('loadeddata', r, { once: true }))),
+    sleep(5000),
+  ]);
+  if (gen !== cam.gen || !cam.stream) return;
   $('camRes').textContent = `${video.videoWidth}×${video.videoHeight}`;
   const caps = cam.track.getCapabilities?.() || {};
   $('torch').hidden = !caps.torch;
   try { await cam.track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch {}
-  msg.textContent = '';
-  cam.armed = true;
-  cam.prevSig = null;
-  cam.timer = setInterval(tick, 200);
+  msg.textContent = cam.mlReady ? '' : 'AI 모서리 찾기 준비 중…';
+  cam.smoother.reset();
+  cam.prevScene = null;
+  cam.rawPrev = null;
+  cam.det = null;
+  if (!cam.running) loop(gen);
 }
 
 function stopCamera() {
-  clearInterval(cam.timer);
-  cam.timer = null;
+  cam.gen++;
   cam.stream?.getTracks().forEach(t => t.stop());
   cam.stream = cam.track = null;
   cam.det = null;
@@ -218,67 +342,133 @@ function stopCamera() {
   if (v) v.srcObject = null;
 }
 
-function frameSignature(src) {
-  const ctx = cam.sigCanvas.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(src, 0, 0, 32, 24);
-  const d = ctx.getImageData(0, 0, 32, 24).data;
-  const sig = new Float32Array(32 * 24);
-  for (let i = 0; i < sig.length; i++) sig[i] = (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3;
-  return sig;
-}
-
-const STABLE_MS = 900;
-async function tick() {
-  const video = $('video');
-  if (cam.busy || cam.capturing || video.readyState < 2 || !video.videoWidth) return;
-  cam.busy = true;
+// 검사 고리: 약 0.1초마다 화면을 재고, AI 검출은 걸린 시간에 맞춰 띄엄띄엄 돌린다.
+async function loop(gen) {
+  cam.running = true;
   try {
-    const vw = video.videoWidth, vh = video.videoHeight;
-    const s = Math.min(1, 640 / Math.max(vw, vh));
-    cam.small.width = Math.round(vw * s);
-    cam.small.height = Math.round(vh * s);
-    cam.small.getContext('2d').drawImage(video, 0, 0, cam.small.width, cam.small.height);
-
-    // 움직임: 쪽을 넘기는 동안은 크게 바뀌고, 다 넘기면 멈춘다.
-    const sig = frameSignature(cam.small);
-    let diff = 1;
-    if (cam.prevSig) {
-      let sum = 0;
-      for (let i = 0; i < sig.length; i++) sum += Math.abs(sig[i] - cam.prevSig[i]);
-      diff = sum / sig.length / 255;
-    }
-    cam.prevSig = sig;
-    const now = performance.now();
-    if (diff > 0.05) cam.armed = true;
-    if (diff >= 0.012) cam.stableSince = now;
-
-    const r = await detect(cam.small, { dim: 640 }).catch(() => null);
-    cam.det = r && r.confidence >= 0.45
-      ? { corners: scale(r.corners, 1 / s), confidence: r.confidence }
-      : null;
-    drawOverlay();
-
-    let progress = 0;
-    if (cam.auto && cam.armed && cam.det && cam.det.confidence >= 0.55) {
-      progress = Math.min(1, (now - cam.stableSince) / STABLE_MS);
-      if (progress >= 1) {
-        cam.armed = false;
-        capture('auto');
+    while (gen === cam.gen && cam.stream) {
+      const t0 = performance.now();
+      if (!cam.capturing && !document.hidden) {
+        try { await tick(); } catch (e) { console.warn('tick', e); }
       }
-    }
-    $('autoRing').style.strokeDashoffset = String(226 * (1 - progress));
-    const m = $('camMsg');
-    if (!cam.capturing) {
-      m.textContent = cam.auto
-        ? (cam.armed ? (cam.det ? '그대로 멈추면 찍습니다' : '책을 화면에 담아 주세요') : '다음 쪽으로 넘기세요')
-        : (cam.det ? '' : '종이를 찾는 중…');
+      await sleep(Math.max(30, 100 - (performance.now() - t0)));
     }
   } finally {
-    cam.busy = false;
+    cam.running = false;
   }
 }
 
-function scale(c, k) {
+async function detectLive(canvas) {
+  if (!cam.mlBroken) {
+    const t0 = performance.now();
+    try {
+      const r = await detect(canvas, { ml: true });
+      cam.detMs = cam.detMs * 0.7 + (performance.now() - t0) * 0.3;
+      if (!cam.mlReady) { cam.mlReady = true; }
+      return r;
+    } catch (e) {
+      console.warn('ml live', e);
+      cam.mlBroken = true;
+      toast('AI 모서리 찾기를 쓸 수 없어 기본 검출로 바꿉니다');
+    }
+  }
+  const t0 = performance.now();
+  const r = await detect(canvas, { dim: 480 }).catch(() => null);
+  cam.detMs = cam.detMs * 0.7 + (performance.now() - t0) * 0.3;
+  return r && r.confidence >= 0.5 ? r : null;
+}
+
+async function tick() {
+  const video = $('video');
+  if (video.readyState < 2 || !video.videoWidth) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const diag = Math.hypot(vw, vh);
+  const now = performance.now();
+
+  // 1) 분석용 작은 화면(긴 변 480)
+  const s = Math.min(1, 480 / Math.max(vw, vh));
+  const aw = Math.round(vw * s), ah = Math.round(vh * s);
+  if (cam.ana.width !== aw || cam.ana.height !== ah) { cam.ana.width = aw; cam.ana.height = ah; }
+  const actx = cam.ana.getContext('2d', { willReadFrequently: true });
+  actx.drawImage(video, 0, 0, aw, ah);
+  const px = actx.getImageData(0, 0, aw, ah).data;
+
+  // 2) 장면 변화: 화면 전체를 64칸 너비로 줄여 직전과 비교(손떨림은 위치를 맞춰 뺀다)
+  const sw = 64, sh = Math.max(8, Math.round((64 * ah) / aw));
+  const scene = downsampleGray(px, aw, ah, sw, sh);
+  const motion = cam.prevScene ? alignedDiff(scene, cam.prevScene, sw, sh, 2).aligned : 1;
+  cam.prevScene = scene;
+
+  // 3) 종이 찾기(AI 우선). 걸린 시간에 맞춰 간격을 둔다.
+  let quadMove = 0;
+  if (now - cam.lastDetAt >= Math.max(120, Math.min(450, cam.detMs * 1.3))) {
+    cam.lastDetAt = now;
+    const r = await detectLive(cam.ana);
+    if (!cam.stream) return;
+    let raw = null;
+    if (r) {
+      const c = scaleQuad(r.corners, 1 / s);
+      if (quadCheck(c, vw, vh).ok) raw = c;
+    }
+    quadMove = raw && cam.rawPrev ? quadDistance(raw, cam.rawPrev, diag) : 0;
+    cam.rawPrev = raw;
+    cam.det = cam.smoother.update(raw, now, diag);
+    if (cam.mlReady || cam.mlBroken) {
+      if ($('camMsg').textContent.startsWith('AI 모서리')) $('camMsg').textContent = '';
+    }
+  } else {
+    cam.det = cam.smoother.update(cam.rawPrev, now, diag);
+  }
+
+  // 4) 선명도: 종이 안쪽 두 곳을 원래 해상도로 잘라 잰다.
+  let sharp = 0;
+  if (cam.det) {
+    const sctx = cam.sharpCv.getContext('2d', { willReadFrequently: true });
+    for (const u of [0.32, 0.68]) {
+      const p = quadPoint(cam.det, u, 0.42);
+      const sx = Math.max(0, Math.min(vw - 128, Math.round(p.x - 64)));
+      const sy = Math.max(0, Math.min(vh - 128, Math.round(p.y - 64)));
+      sctx.drawImage(video, sx, sy, 128, 128, 0, 0, 128, 128);
+      const g = downsampleGray(sctx.getImageData(0, 0, 128, 128).data, 128, 128, 128, 128);
+      sharp += sharpness(g, 128, 128);
+    }
+  }
+
+  // 5) 자동 촬영 판단
+  let r = { phase: cam.det ? 'manual' : 'search', progress: 0, fire: false };
+  if (cam.auto) {
+    r = cam.shooter.update({ t: now, quad: cam.det, quadMove, motion, sharp, scene, sceneW: sw, sceneH: sh });
+    if (r.wantSig) cam.shooter.recheck(liveSignature(video, cam.det), now);
+    if (r.fire) {
+      const sig = liveSignature(video, cam.det);
+      if (cam.shooter.isSame(sig)) cam.shooter.markSame();
+      else capture('auto', { scene, sig });
+    }
+  }
+  cam.phase = r.phase;
+  if (TRACE) TRACE.push({ t: Math.round(now), phase: r.phase, motion: +motion.toFixed(4), move: +quadMove.toFixed(4), sharp: Math.round(sharp), det: !!cam.det, ml: cam.mlReady, detMs: Math.round(cam.detMs) });
+  drawOverlay();
+  $('autoRing').style.strokeDashoffset = String(226 * (1 - (r.progress || 0)));
+  const m = $('camMsg');
+  if (!cam.capturing && !m.textContent.startsWith('AI 모서리')) {
+    m.dataset.phase = r.phase;
+    m.textContent = cam.auto ? (PHASE_MSG[r.phase] ?? '') : (cam.det ? '' : '종이를 찾는 중…');
+  }
+}
+
+// 지금 화면의 쪽 서명(같은 쪽인지 가리는 데 쓴다). 긴 변 720으로 떠서 사각형 안을 편다.
+function liveSignature(video, quad) {
+  if (!quad) return null;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.min(1, 720 / Math.max(vw, vh));
+  const w = Math.round(vw * s), h = Math.round(vh * s);
+  if (cam.sigCv.width !== w || cam.sigCv.height !== h) { cam.sigCv.width = w; cam.sigCv.height = h; }
+  const ctx = cam.sigCv.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(video, 0, 0, w, h);
+  return pageSignature(ctx.getImageData(0, 0, w, h).data, w, h, scaleQuad(quad, s));
+}
+
+function scaleQuad(c, k) {
   const f = p => ({ x: p.x * k, y: p.y * k });
   return { topLeft: f(c.topLeft), topRight: f(c.topRight), bottomRight: f(c.bottomRight), bottomLeft: f(c.bottomLeft) };
 }
@@ -288,28 +478,32 @@ function drawOverlay() {
   const cv = $('overlay');
   const dpr = window.devicePixelRatio || 1;
   const cw = cv.clientWidth, ch = cv.clientHeight;
-  if (cv.width !== Math.round(cw * dpr)) { cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr); }
+  if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) {
+    cv.width = Math.round(cw * dpr);
+    cv.height = Math.round(ch * dpr);
+  }
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cw, ch);
-  if (!cam.det) return;
+  if (!cam.det || !video.videoWidth) return;
   const vw = video.videoWidth, vh = video.videoHeight;
   const k = Math.min(cw / vw, ch / vh);
   const ox = (cw - vw * k) / 2, oy = (ch - vh * k) / 2;
   const P = p => [ox + p.x * k, oy + p.y * k];
-  const c = cam.det.corners;
+  const c = cam.det;
+  const color = { wait: '#3ccf7a', same: '#3ccf7a', steady: '#4f8dff', focus: '#4f8dff', manual: '#4f8dff', fire: '#ffffff' }[cam.phase] || '#ffcc33';
   ctx.beginPath();
   ctx.moveTo(...P(c.topLeft));
   ctx.lineTo(...P(c.topRight));
   ctx.lineTo(...P(c.bottomRight));
   ctx.lineTo(...P(c.bottomLeft));
   ctx.closePath();
-  ctx.fillStyle = 'rgba(47,111,222,.18)';
+  ctx.fillStyle = cam.phase === 'wait' || cam.phase === 'same' ? 'rgba(60,207,122,.14)' : 'rgba(47,111,222,.16)';
   ctx.fill();
   ctx.lineWidth = 3;
-  ctx.strokeStyle = cam.det.confidence >= 0.55 ? '#4f8dff' : '#ffcc33';
+  ctx.strokeStyle = color;
   ctx.stroke();
-  if (segGet($('layoutSeg')) === 'spread') {
+  if (effectiveLayout(c) === 'spread') {
     const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
     ctx.setLineDash([8, 6]);
     ctx.beginPath();
@@ -320,83 +514,128 @@ function drawOverlay() {
   }
 }
 
-async function capture(kind) {
+async function capture(kind, extra = {}) {
   if (cam.capturing) return;
   const video = $('video');
-  if (!video.videoWidth) return;
+  if (!video.videoWidth || !state.doc) return;
+  const docId = state.doc.id; // 저장하는 동안 화면이 바뀌어도 찍은 문서에 넣는다
   cam.capturing = true;
   const flash = $('flash');
   flash.classList.add('on');
   setTimeout(() => flash.classList.remove('on'), 60);
+  shutterSound();
   try {
-    const c = makeCanvas(video.videoWidth, video.videoHeight);
-    c.getContext('2d').drawImage(video, 0, 0);
-    const live = cam.det?.corners;
-    const blob = await toBlob(c, 0.95);
-    // 큰 해상도에서 한 번 더 찾아 모서리를 정확히 한다. 못 찾으면 화면에 보이던 사각형을 쓴다.
+    const { canvas: c, s } = grabFrame(video);
+    const live = cam.det ? scaleQuad(cam.det, s) : null;
+    // 찍은 그 프레임에서 AI로 한 번 더 찾아 모서리를 정확히 한다. 화면에 보이던 사각형과 크게 다르면 화면 쪽을 믿는다.
     const r = await detectBest(c).catch(() => null);
-    const corners = (r && r.confidence >= 0.5 ? r.corners : live) || defaultCorners(c.width, c.height);
-    const shot = newShot(blob, corners);
+    const diag = Math.hypot(c.width, c.height);
+    let corners = live || defaultCorners(c.width, c.height);
+    if (r && (!live || quadDistance(r.corners, live, diag) < 0.05)) corners = r.corners;
+    else if (!live && r) corners = r.corners;
+    const blob = await toBlob(c, 0.93);
+    const shot = {
+      id: store.uid(),
+      docId,
+      blob,
+      corners,
+      layout: effectiveLayout(corners),
+      spine: null,
+      dewarp: S.get('dewarp', false),
+    };
+    const review = kind === 'manual' && S.get('review', true);
+    if (review) shot.reviewing = true;
     await store.put('shots', shot);
-    cam.count++;
-    $('shotCount').textContent = String(cam.count);
-    $('lastThumb').src = url(blob);
-    if (kind === 'manual' && S.get('review', true)) {
+    const sig = extra.sig || liveSignature(video, cam.det);
+    cam.shooter.captured(extra.scene || cam.prevScene, sig);
+    cam.shots.push({ id: shot.id, url: URL.createObjectURL(blob), scene: extra.scene || cam.prevScene, sig });
+    updateShotUi(true);
+    if (review) {
       stopCamera();
       await openEditor(shot, { isNew: true, from: 'camera' });
     } else {
-      enqueue('사진 처리', () => processShot(shot));
+      jobs.add(shot.id);
     }
   } catch (e) {
     console.error(e);
+    cam.shooter.failed(performance.now());
     toast('촬영에 실패했습니다: ' + e.message);
   } finally {
     cam.capturing = false;
   }
 }
 
-function newShot(blob, corners, layout) {
-  return {
-    id: store.uid(),
-    docId: state.doc.id,
-    blob,
-    corners,
-    layout: layout || S.get('layout', 'single'),
-    spine: null,
-    dewarp: S.get('dewarp', false),
-  };
+function updateShotUi(pop = false) {
+  const n = cam.shots.length;
+  $('shotCount').textContent = String(n);
+  const last = cam.shots[n - 1];
+  if (last) $('lastThumb').src = last.url;
+  else $('lastThumb').removeAttribute('src');
+  $('camUndo').hidden = n === 0;
+  if (pop) {
+    const b = $('camDone');
+    b.classList.remove('pop');
+    void b.offsetWidth;
+    b.classList.add('pop');
+  }
+}
+
+// 방금 찍은 사진 지우기(흐리게 찍혔거나 같은 쪽을 또 찍은 경우). 지우면 그 쪽을 다시 찍을 수 있게 무장한다.
+async function undoLastShot() {
+  const last = cam.shots.pop();
+  if (!last) return;
+  jobs.list = jobs.list.filter(id => id !== last.id);
+  const pages = (await store.byDoc('pages', state.doc.id)).filter(p => p.shotId === last.id);
+  await store.tx(['shots', 'pages'], 'readwrite', s => {
+    s.shots.delete(last.id);
+    for (const p of pages) s.pages.delete(p.id);
+  });
+  if (pages.length) await store.updateDoc(state.doc.id, d => { d.order = d.order.filter(id => !pages.some(p => p.id === id)); });
+  URL.revokeObjectURL(last.url);
+  const prev = cam.shots[cam.shots.length - 1];
+  cam.shooter.captured(prev?.scene || null, prev?.sig || null);
+  cam.shooter.armed = true;
+  updateShotUi();
+  updatePending();
+  toast('방금 찍은 사진을 지웠습니다', 1500);
 }
 
 // 사진 앱 카메라나 앨범에서 가져온 사진
 async function importFiles(files, review) {
   if (!files.length) return;
-  busy('사진을 읽는 중…');
-  try {
-    const shots = [];
-    for (const f of files) {
+  const docId = state.doc.id;
+  let ok = 0, failed = 0, single = null, fullFallback = 0;
+  for (let i = 0; i < files.length; i++) {
+    busy(files.length > 1 ? `사진을 읽는 중… ${i + 1}/${files.length}` : '사진을 읽는 중…');
+    try {
+      const f = files[i];
       const c = await loadCanvas(f);
       const r = await detectBest(c);
       // 너무 커서 줄였거나 JPEG가 아니면 줄인 그림을 저장한다(모서리 좌표가 그 그림 기준이다).
       const blob = c.scaled || f.type !== 'image/jpeg' ? await toBlob(c, 0.93) : f;
       // 앨범 사진은 카메라 화면의 배치 선택을 거치지 않으므로 사각형 모양으로 고른다.
       // 종이를 못 찾았으면 종이가 화면을 꽉 채운 사진일 가능성이 높아 거의 전체(2% 안쪽)를 잡는다.
-      const shot = r ? newShot(blob, r.corners, guessLayout(r.corners)) : newShot(blob, defaultCorners(c.width, c.height, 0.02));
-      if (!r && !review) toast('종이 테두리를 못 찾아 사진 전체를 썼습니다. 쪽 보기에서 「다시 자르기」로 맞출 수 있습니다.', 4000);
+      const corners = r ? r.corners : defaultCorners(c.width, c.height, 0.02);
+      if (!r) fullFallback++;
+      const shot = { id: store.uid(), docId, blob, corners, layout: r ? guessLayout(r.corners) : 'single', spine: null, dewarp: S.get('dewarp', false) };
+      if (review && files.length === 1) shot.reviewing = true;
       await store.put('shots', shot);
-      shots.push(shot);
+      ok++;
+      if (shot.reviewing) single = shot;
+      else jobs.add(shot.id);
+    } catch (e) {
+      console.error(e);
+      failed++;
     }
-    busy(null);
-    if (review && shots.length === 1) {
-      await openEditor(shots[0], { isNew: true, from: $('camera').classList.contains('active') ? 'camera' : 'doc' });
-    } else {
-      shots.forEach(s => enqueue('사진 처리', () => processShot(s)));
-      if (!$('camera').classList.contains('active')) await openDoc(state.doc.id);
-      else toast(`${shots.length}장을 넣었습니다`);
-    }
-  } catch (e) {
-    busy(null);
-    console.error(e);
-    toast('사진을 읽지 못했습니다: ' + e.message);
+  }
+  busy(null);
+  if (failed) toast(`사진 ${failed}장을 읽지 못했습니다`, 3500);
+  else if (fullFallback && !single) toast('종이 테두리를 못 찾은 사진은 전체를 썼습니다. 쪽 보기의 「다시 자르기」로 맞출 수 있습니다.', 4000);
+  if (single) {
+    await openEditor(single, { isNew: true, from: onScreen('camera') ? 'camera' : 'doc' });
+  } else if (ok) {
+    if (!onScreen('camera')) await openDoc(docId);
+    else toast(`${ok}장을 넣었습니다`);
   }
 }
 
@@ -446,7 +685,9 @@ async function editConfirm() {
   const ed = state.edit;
   if (!ed) return;
   ed.shot.corners = ed.editor.getCorners();
-  ed.shot.layout = segGet($('editLayout'));
+  const layout = segGet($('editLayout'));
+  if (layout !== ed.shot.layout) ed.shot.skipSides = []; // 배치를 바꾸면 지운 반쪽 기록은 의미가 없다
+  ed.shot.layout = layout;
   ed.shot.dewarp = $('editDewarp').checked;
   if (ed.shot.layout === 'spread') {
     await openSplit(ed);
@@ -457,8 +698,10 @@ async function editConfirm() {
 }
 
 async function finishShot(ed) {
+  ed.shot.reviewing = false;
+  ed.shot.done = false;
   await store.put('shots', ed.shot);
-  enqueue('사진 처리', () => processShot(ed.shot));
+  jobs.add(ed.shot.id);
   state.edit = ed;
   await closeEditor(ed.opts.from);
 }
@@ -516,14 +759,20 @@ async function openDoc(id, showScreen = true) {
 }
 
 async function loadPages() {
-  const pages = await store.byDoc('pages', state.doc.id);
+  const id = state.doc.id;
+  const [doc, pages] = await Promise.all([store.get('docs', id), store.byDoc('pages', id)]);
+  if (!doc) { state.pages = []; return; }
+  if (state.doc?.id === id) state.doc = doc;
   const map = Object.fromEntries(pages.map(p => [p.id, p]));
-  state.pages = state.doc.order.map(id => map[id]).filter(Boolean);
+  state.pages = doc.order.map(pid => map[pid]).filter(Boolean);
 }
 
+let renderSeq = 0;
 async function renderDoc() {
-  releaseUrls();
+  const seq = ++renderSeq;
   await loadPages();
+  if (seq !== renderSeq) return; // 더 늦게 시작한 그리기가 있으면 이건 버린다
+  releaseUrls();
   const grid = $('pageGrid');
   grid.innerHTML = '';
   state.pages.forEach((p, i) => {
@@ -542,11 +791,6 @@ async function renderDoc() {
   updatePending();
 }
 
-async function saveDoc() {
-  state.doc.updated = Date.now();
-  await store.put('docs', state.doc);
-}
-
 // ---------- 쪽 보기 ----------
 let pageUrl = null;
 function openPage(i) {
@@ -554,11 +798,16 @@ function openPage(i) {
   state.pageIndex = Math.max(0, Math.min(state.pages.length - 1, i));
   const p = state.pages[state.pageIndex];
   show('page');
+  $('pageView').classList.remove('zoomed');
   if (pageUrl) URL.revokeObjectURL(pageUrl);
   pageUrl = URL.createObjectURL(p.out);
   $('pageImg').src = pageUrl;
   $('pageNo').textContent = `${state.pageIndex + 1} / ${state.pages.length}`;
-  $('filterRow').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.f === p.filter));
+  $('filterRow').querySelectorAll('button').forEach(b => {
+    b.classList.toggle('on', b.dataset.f === p.filter);
+    b.textContent = b.dataset.f === 'auto' && p.filter === 'auto' && p.autoKind
+      ? `자동 · ${AUTO_KINDS[p.autoKind] || ''}` : FILTERS[b.dataset.f];
+  });
   $('pagePrev').disabled = state.pageIndex === 0;
   $('pageNext').disabled = state.pageIndex === state.pages.length - 1;
 }
@@ -570,7 +819,7 @@ async function rerender(change) {
     change(p);
     await renderPage(p);
     await store.put('pages', p);
-    await saveDoc();
+    await store.updateDoc(state.doc.id, () => {});
     openPage(state.pageIndex);
   } catch (e) {
     toast('실패했습니다: ' + e.message);
@@ -582,10 +831,12 @@ async function rerender(change) {
 async function movePage(delta) {
   const i = state.pageIndex, j = i + delta;
   if (j < 0 || j >= state.pages.length) return;
-  const o = state.doc.order;
-  const a = o.indexOf(state.pages[i].id), b = o.indexOf(state.pages[j].id);
-  [o[a], o[b]] = [o[b], o[a]];
-  await saveDoc();
+  const a = state.pages[i].id, b = state.pages[j].id;
+  await store.updateDoc(state.doc.id, d => {
+    const ia = d.order.indexOf(a), ib = d.order.indexOf(b);
+    if (ia < 0 || ib < 0) return false;
+    [d.order[ia], d.order[ib]] = [d.order[ib], d.order[ia]];
+  });
   await loadPages();
   openPage(j);
   toast(`${j + 1}쪽으로 옮겼습니다`, 1200);
@@ -594,46 +845,83 @@ async function movePage(delta) {
 async function deletePage() {
   const p = state.pages[state.pageIndex];
   if (!confirm(`${state.pageIndex + 1}쪽을 지울까요?`)) return;
-  state.doc.order = state.doc.order.filter(id => id !== p.id);
-  await store.del('pages', p.id);
-  const rest = (await store.byDoc('pages', state.doc.id)).filter(x => x.shotId === p.shotId);
-  if (!rest.length) await store.del('shots', p.shotId);
-  await saveDoc();
+  const rest = (await store.byDoc('pages', state.doc.id)).filter(x => x.shotId === p.shotId && x.id !== p.id);
+  const shot = await store.get('shots', p.shotId);
+  await store.tx(['pages', 'shots'], 'readwrite', s => {
+    s.pages.delete(p.id);
+    if (!rest.length) s.shots.delete(p.shotId);
+    else if (shot && p.side !== 'full') {
+      // 펼친 면의 한쪽만 지웠으면 기록해 두어, 다시 자를 때 지운 쪽이 되살아나지 않게 한다.
+      shot.skipSides = [...new Set([...(shot.skipSides || []), p.side])];
+      s.shots.put(shot);
+    }
+  });
+  await store.updateDoc(state.doc.id, d => { d.order = d.order.filter(id => id !== p.id); });
   await loadPages();
   if (state.pages.length) openPage(state.pageIndex);
   else openDoc(state.doc.id);
 }
 
+async function filterAll(f) {
+  await jobs.idle();
+  await loadPages();
+  const list = state.pages.slice();
+  try {
+    for (let i = 0; i < list.length; i++) {
+      busy(`모든 쪽에 「${FILTERS[f]}」 적용 중… ${i + 1}/${list.length}`);
+      const p = list[i];
+      if (p.filter === f && f !== 'auto') continue;
+      p.filter = f;
+      await renderPage(p);
+      await store.put('pages', p);
+    }
+    await store.updateDoc(state.doc.id, () => {});
+    S.set('filter', f);
+    toast(`모든 쪽을 「${FILTERS[f]}」로 바꿨습니다. 새로 찍는 쪽도 이 필터로 시작합니다.`, 3500);
+  } catch (e) {
+    toast('실패했습니다: ' + e.message);
+  } finally {
+    busy(null);
+    await renderDoc();
+  }
+}
+
 // ---------- 내보내기 ----------
 // iOS는 공유 시트를 사용자의 탭 직후에만 열어 준다. PDF를 만드는 데 시간이 걸리면 그 기회가 지나가므로,
-// 다 만든 뒤 「공유」 버튼을 한 번 더 누르게 한다.
+// 다 만든 뒤 「공유」 버튼을 한 번 더 누르게 한다. 공유가 안 되면 같은 창에서 「파일로 받기」를 쓸 수 있다.
+function download(f) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(f);
+  a.download = f.name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
 function offerShare(files, title) {
   const dlg = document.createElement('dialog');
-  dlg.innerHTML = `<h2>준비됐습니다</h2><p class="small"></p><menu style="gap:8px">
-    <button class="btn ghost" value="close">닫기</button><button class="btn primary" value="share">공유 · 저장</button></menu>`;
+  dlg.innerHTML = `<h2>준비됐습니다</h2><p class="small"></p><menu style="gap:8px;flex-wrap:wrap">
+    <button class="btn ghost" value="close">닫기</button><button class="btn ghost" value="download">파일로 받기</button>
+    <button class="btn primary" value="share">공유 · 저장</button></menu>`;
   dlg.querySelector('p').textContent = files.length === 1
     ? `${files[0].name} (${(files[0].size / 1048576).toFixed(1)}MB). 공유 시트에서 「파일에 저장」이나 굿노트를 고르세요.`
     : `사진 ${files.length}장. 공유 시트에서 「이미지 저장」을 고르면 사진 앱에 들어갑니다.`;
+  const canShare = !!navigator.canShare?.({ files });
+  if (!canShare) dlg.querySelector('[value="share"]').hidden = true;
   document.body.append(dlg);
   dlg.showModal();
+  const close = () => { dlg.close(); dlg.remove(); };
   dlg.querySelector('menu').addEventListener('click', async e => {
     const v = e.target.closest('button')?.value;
     if (!v) return;
-    if (v === 'share') {
-      if (navigator.canShare?.({ files })) {
-        try { await navigator.share({ files, title }); } catch (err) { if (err.name !== 'AbortError') toast('공유 실패: ' + err.message); }
-      } else {
-        for (const f of files) {
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(f);
-          a.download = f.name;
-          a.click();
-          setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-        }
-      }
+    if (v === 'close') return close();
+    if (v === 'download') { files.forEach(download); return; }
+    try {
+      await navigator.share({ files, title });
+      close();
+    } catch (err) {
+      if (err.name !== 'AbortError') toast('공유하지 못했습니다. 「파일로 받기」를 눌러 보세요. (' + err.message + ')', 4500);
     }
-    dlg.close();
-    dlg.remove();
   });
 }
 
@@ -643,17 +931,22 @@ function safeName(s) {
 }
 
 async function exportPdf() {
-  await state.queue;
+  const docId = state.doc.id;
+  busy('남은 사진을 처리하는 중…');
+  await jobs.idle();
+  if (state.doc?.id !== docId) return busy(null);
   await loadPages();
-  if (!state.pages.length) return;
-  const { jsPDF } = window.jspdf;
-  const a4 = S.get('pdfSize', 'image') === 'a4';
-  busy('PDF를 만드는 중…');
+  if (!state.pages.length) return busy(null);
   try {
+    if (!window.jspdf?.jsPDF) throw new Error('PDF 도구를 불러오지 못했습니다. 인터넷에 연결된 상태에서 앱을 한 번 다시 열어 주세요.');
+    const { jsPDF } = window.jspdf;
+    const a4 = S.get('pdfSize', 'image') === 'a4';
+    const pages = state.pages.slice();
+    const title = state.doc.title;
     let pdf = null;
-    for (let i = 0; i < state.pages.length; i++) {
-      busy(`PDF를 만드는 중… ${i + 1}/${state.pages.length}`);
-      const p = state.pages[i];
+    for (let i = 0; i < pages.length; i++) {
+      busy(`PDF를 만드는 중… ${i + 1}/${pages.length}`);
+      const p = pages[i];
       const bytes = new Uint8Array(await p.out.arrayBuffer());
       const land = p.w > p.h;
       let pw, ph;
@@ -667,19 +960,19 @@ async function exportPdf() {
       else pdf.addPage(fmt, orient);
       pdf.addImage(bytes, 'JPEG', (pw - iw) / 2, (ph - ih) / 2, iw, ih, undefined, 'NONE');
     }
-    pdf.setProperties({ title: state.doc.title });
+    pdf.setProperties({ title });
     const blob = pdf.output('blob');
     busy(null);
-    offerShare([new File([blob], safeName(state.doc.title) + '.pdf', { type: 'application/pdf' })], state.doc.title);
+    offerShare([new File([blob], safeName(title) + '.pdf', { type: 'application/pdf' })], title);
   } catch (e) {
     busy(null);
     console.error(e);
-    toast('PDF를 만들지 못했습니다: ' + e.message);
+    toast('PDF를 만들지 못했습니다: ' + e.message, 4500);
   }
 }
 
 async function exportImages() {
-  await state.queue;
+  await jobs.idle();
   await loadPages();
   const base = safeName(state.doc.title);
   const files = state.pages.map((p, i) => new File([p.out], `${base}_${String(i + 1).padStart(3, '0')}.jpg`, { type: 'image/jpeg' }));
@@ -690,8 +983,10 @@ async function exportImages() {
 function openSettings() {
   const sel = $('setFilter');
   sel.innerHTML = Object.entries(FILTERS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
-  sel.value = S.get('filter', 'color');
+  sel.value = S.get('filter', 'auto');
   $('setReview').checked = S.get('review', true);
+  $('setAutoStart').checked = S.get('autoStart', true);
+  $('setSound').checked = S.get('sound', true);
   $('setDewarp').checked = S.get('dewarp', false);
   $('setPdfSize').value = S.get('pdfSize', 'image');
   navigator.storage?.estimate?.().then(({ usage, quota }) => {
@@ -708,6 +1003,7 @@ async function showHome() {
 
 // ---------- 연결 ----------
 function wire() {
+  document.addEventListener('pointerdown', unlockAudio, { once: true, capture: true });
   $('btnNewScan').onclick = async () => openCamera(await newDoc());
   $('fileImport').onchange = async e => {
     const files = [...e.target.files];
@@ -720,19 +1016,25 @@ function wire() {
   $('settingsDlg').addEventListener('close', () => {
     S.set('filter', $('setFilter').value);
     S.set('review', $('setReview').checked);
+    S.set('autoStart', $('setAutoStart').checked);
+    S.set('sound', $('setSound').checked);
     S.set('dewarp', $('setDewarp').checked);
     S.set('pdfSize', $('setPdfSize').value);
   });
 
   segInit($('layoutSeg'), v => S.set('layout', v));
-  $('camClose').onclick = () => (cam.count || state.pending ? openDoc(state.doc.id) : discardEmptyAndHome());
+  $('camClose').onclick = () => (cam.shots.length || pendingCount() ? openDoc(state.doc.id) : discardEmptyAndHome());
   $('camDone').onclick = () => openDoc(state.doc.id);
+  $('camUndo').onclick = undoLastShot;
   $('shutter').onclick = () => capture('manual');
   $('autoBtn').onclick = () => {
     cam.auto = !cam.auto;
-    cam.armed = true;
+    cam.shooter.armed = true;
+    cam.shooter.stillSince = null;
     $('autoBtn').classList.toggle('on', cam.auto);
-    toast(cam.auto ? '자동 촬영: 책이 멈추면 찍고, 쪽을 넘기면 다음 장을 기다립니다' : '자동 촬영을 껐습니다');
+    $('shutter').classList.toggle('auto', cam.auto);
+    S.set('autoStart', cam.auto);
+    toast(cam.auto ? '자동 촬영: 책이 멈추고 초점이 맞으면 찍고, 쪽을 넘기면 다음 장을 기다립니다' : '자동 촬영을 껐습니다');
   };
   $('torch').onclick = async () => {
     cam.torch = !cam.torch;
@@ -747,14 +1049,18 @@ function wire() {
     if (files.length) await importFiles(files, S.get('review', true));
   };
 
-  segInit($('editLayout'), v => S.set('layout', v));
+  segInit($('editLayout')); // 한 장의 배치만 바꾼다(카메라 기본값은 건드리지 않음)
   $('editOk').onclick = editConfirm;
   $('editCancel').onclick = async () => {
     const ed = state.edit;
     if (ed?.opts.isNew) {
       await store.del('shots', ed.shot.id);
-      cam.count = Math.max(0, cam.count - 1);
-      $('shotCount').textContent = String(cam.count);
+      const i = cam.shots.findIndex(s => s.id === ed.shot.id);
+      if (i >= 0) { URL.revokeObjectURL(cam.shots[i].url); cam.shots.splice(i, 1); }
+      const prev = cam.shots[cam.shots.length - 1];
+      cam.shooter.captured(prev?.scene || null, prev?.sig || null);
+      cam.shooter.armed = true;
+      updateShotUi();
     }
     await closeEditor(ed?.opts.from || 'doc');
   };
@@ -776,7 +1082,7 @@ function wire() {
   };
 
   initSplitDrag();
-  window.addEventListener('resize', () => $('split').classList.contains('active') && placeSplitLine());
+  window.addEventListener('resize', () => onScreen('split') && placeSplitLine());
   $('splitBack').onclick = async () => {
     const ed = state.edit;
     show('edit');
@@ -790,8 +1096,10 @@ function wire() {
 
   $('docBack').onclick = showHome;
   $('docTitle').onchange = async () => {
-    state.doc.title = $('docTitle').value.trim() || docTitleNow();
-    await saveDoc();
+    const t = $('docTitle').value.trim() || docTitleNow();
+    $('docTitle').value = t;
+    const d = await store.updateDoc(state.doc.id, doc => { doc.title = t; });
+    if (d) state.doc = d;
   };
   $('docAdd').onclick = () => openCamera(state.doc);
   $('docPdf').onclick = exportPdf;
@@ -800,15 +1108,29 @@ function wire() {
     const v = $('docMenuDlg').returnValue;
     $('docMenuDlg').returnValue = '';
     if (v === 'images') await exportImages();
+    if (v === 'filterAll') $('filterDlg').showModal();
     if (v === 'reverse') {
-      state.doc.order.reverse();
-      await saveDoc();
+      await store.updateDoc(state.doc.id, d => { d.order.reverse(); });
       await renderDoc();
     }
     if (v === 'delete' && confirm(`「${state.doc.title}」과 쪽 ${state.doc.order.length}개를 지울까요? 되돌릴 수 없습니다.`)) {
-      await store.deleteDoc(state.doc.id);
+      const id = state.doc.id;
+      await store.deleteDoc(id);
       await showHome();
     }
+  });
+  const fl = $('filterAllList');
+  for (const [k, v] of Object.entries(FILTERS)) {
+    const b = document.createElement('button');
+    b.className = 'btn block';
+    b.value = k;
+    b.textContent = v;
+    fl.append(b);
+  }
+  $('filterDlg').addEventListener('close', async () => {
+    const v = $('filterDlg').returnValue;
+    $('filterDlg').returnValue = '';
+    if (v && FILTERS[v]) await filterAll(v);
   });
 
   const fr = $('filterRow');
@@ -831,9 +1153,25 @@ function wire() {
     const shot = await store.get('shots', state.pages[state.pageIndex].shotId);
     if (shot) await openEditor(shot, { isNew: false, from: 'page' });
   };
-  let sx = null;
-  const view = document.querySelector('.page-view');
-  view.addEventListener('touchstart', e => { sx = e.touches.length === 1 ? e.touches[0].clientX : null; }, { passive: true });
+  // 쪽 보기: 두 번 탭하면 확대(작은 글자 확인), 확대 중에는 끌어서 보고 넘기기는 멈춘다.
+  const view = $('pageView');
+  let lastTap = 0, sx = null;
+  view.addEventListener('click', e => {
+    const t = Date.now();
+    if (t - lastTap < 320) {
+      const zoom = !view.classList.contains('zoomed');
+      view.classList.toggle('zoomed', zoom);
+      if (zoom) {
+        const img = $('pageImg');
+        requestAnimationFrame(() => {
+          view.scrollLeft = (img.offsetWidth - view.clientWidth) * ((e.offsetX || 0) / (img.clientWidth || 1));
+          view.scrollTop = (img.offsetHeight - view.clientHeight) * ((e.offsetY || 0) / (img.clientHeight || 1));
+        });
+      }
+      lastTap = 0;
+    } else lastTap = t;
+  });
+  view.addEventListener('touchstart', e => { sx = e.touches.length === 1 && !view.classList.contains('zoomed') ? e.touches[0].clientX : null; }, { passive: true });
   view.addEventListener('touchend', e => {
     if (sx === null) return;
     const dx = e.changedTouches[0].clientX - sx;
@@ -843,12 +1181,12 @@ function wire() {
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopCamera();
-    else if ($('camera').classList.contains('active')) startCamera();
+    else if (onScreen('camera')) startCamera();
   });
 }
 
 async function discardEmptyAndHome() {
-  if (state.doc && !state.doc.order.length && !state.pending) await store.deleteDoc(state.doc.id);
+  if (state.doc && !state.doc.order.length && !pendingCount()) await store.deleteDoc(state.doc.id);
   await showHome();
 }
 
@@ -861,16 +1199,24 @@ async function init() {
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(e => console.warn('sw', e));
   }
+  const shots = await store.all('shots');
+  const pages = await store.all('pages');
+  const withPages = new Set(pages.map(p => p.shotId));
+  // 모서리 확인 화면에서 확정하지 않고 떠난 새 사진은 버린다.
+  for (const s of shots) if (s.reviewing && !withPages.has(s.id)) await store.del('shots', s.id);
   // 빈 문서(카메라만 켰다 끈 것) 정리
+  const live = new Set(shots.filter(s => !s.reviewing || withPages.has(s.id)).map(s => s.docId));
   for (const d of await store.all('docs')) {
-    if (!d.order.length && (await store.byDoc('shots', d.id)).length === 0 && Date.now() - d.created > 60000) await store.deleteDoc(d.id);
+    if (!d.order.length && !live.has(d.id) && Date.now() - d.created > 60000) await store.deleteDoc(d.id);
   }
   await renderHome();
-  // 남아 있는(처리 도중 앱이 닫힌) 사진을 다시 처리한다.
-  const pages = await store.all('pages');
-  const done = new Set(pages.map(p => p.shotId));
-  for (const s of await store.all('shots')) if (!done.has(s.id)) enqueue('남은 사진 처리', () => processShot(s));
+  // 처리 도중 앱이 닫힌 사진을 다시 처리한다(예전 판의 사진은 쪽이 있으면 끝난 것으로 본다).
+  for (const s of shots) {
+    if (s.reviewing) continue;
+    const done = s.done ?? withPages.has(s.id);
+    if (!done) jobs.add(s.id);
+  }
 }
 
-window.__bookscan = { state, store, processShot, importFiles, newDoc, openDoc, openEditor }; // 디버깅용
+window.__bookscan = { TRACE, state, store, cam, jobs, processShot, importFiles, newDoc, openDoc, openEditor, capture }; // 디버깅·시험용
 init();

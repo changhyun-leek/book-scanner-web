@@ -7,7 +7,7 @@ export { guessLayout, quadCheck } from './book.js';
 export const ML_BASE = new URL('../vendor/scanic-ml/', import.meta.url).href;
 export const EXPAND = 0.05; // 휜 쪽 펴기 때 위아래로 더 잘라 오는 비율
 const MAX_SIDE = 3200; // 쪽 이미지 긴 변 상한(책 한 쪽 기준 300dpi 남짓)
-const MAX_SRC_PIXELS = 16e6; // iOS 캔버스 한도(16.7M 화소) 아래로
+export const MAX_SRC_PIXELS = 16e6; // iOS 캔버스 한도(16.7M 화소) 아래로
 
 const scanner = new Scanner();
 
@@ -26,6 +26,15 @@ export async function loadCanvas(blob) {
   bmp.close?.();
   c.scaled = s < 1;
   return c;
+}
+
+// 카메라 프레임을 iOS 캔버스 한도 아래 크기로 뜬다. 돌려준 s는 원래 좌표에 곱할 배율이다.
+export function grabFrame(video) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.min(1, Math.sqrt(MAX_SRC_PIXELS / (vw * vh)));
+  const c = makeCanvas(Math.round(vw * s), Math.round(vh * s));
+  c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+  return { canvas: c, s };
 }
 
 export function toBlob(canvas, q = 0.9) {
@@ -113,13 +122,14 @@ export async function buildBases(shot) {
   let parts;
   if (shot.layout === 'spread') {
     const ratio = shot.spine ?? findSpine(img).ratio;
+    const skip = shot.skipSides || [];
     const [l, r] = splitAt(img, ratio * img.width);
     // 제본선 바로 옆 그림자 띠(쪽 너비의 2%)는 잘라 낸다.
     const gutter = im => Math.round(im.width * 0.02);
     parts = [
       { side: 'left', image: cropImage(l, 0, 0, l.width - gutter(l), l.height) },
       { side: 'right', image: cropImage(r, gutter(r), 0, r.width - gutter(r), r.height) },
-    ];
+    ].filter(p => !skip.includes(p.side)); // 사용자가 지운 반쪽은 다시 자를 때도 살리지 않는다
   } else {
     parts = [{ side: 'full', image: img }];
   }
@@ -143,13 +153,17 @@ export async function renderPage(page) {
   ctx.rotate((rot * Math.PI) / 180);
   ctx.drawImage(bmp, -bmp.width / 2, -bmp.height / 2);
   bmp.close?.();
+  page.autoKind = null;
   if (page.filter !== 'original') {
     const data = ctx.getImageData(0, 0, c.width, c.height);
     applyFilter(data, page.filter);
+    if (page.filter === 'auto') page.autoKind = data.autoKind;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.putImageData(data, 0, 0);
   }
-  page.out = await toBlob(c, 0.88);
+  // 흑백 글자는 JPEG 손실이 획 가장자리에 얼룩으로 남기 쉬워 조금 더 높은 화질로 저장한다(OCR용).
+  const crisp = page.filter === 'bw' || (page.filter === 'auto' && page.autoKind !== 'photo');
+  page.out = await toBlob(c, crisp ? 0.92 : 0.88);
   page.thumb = await toBlob(limit(c, 360), 0.8);
   page.w = c.width;
   page.h = c.height;
