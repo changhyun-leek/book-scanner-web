@@ -1,7 +1,7 @@
 // 사진 한 장(shot)을 쪽 이미지로 만드는 과정. 종이 찾기·원근 보정은 scanic, 나머지는 book.js / enhance.js.
 import { Scanner, extractDocument } from '../vendor/scanic/scanic.js';
 import { applyFilter } from './enhance.js';
-import { findSpine, splitAt, cropImage, expandVertical, detectPageEdges, dewarpByEdges, quadCheck, edgeSupport } from './book.js';
+import { findSpine, splitAt, cropImage, expandVertical, dewarpByEdges, lineWarpEdges, quadCheck, edgeSupport } from './book.js';
 export { guessLayout, quadCheck } from './book.js';
 
 export const ML_BASE = new URL('../vendor/scanic-ml/', import.meta.url).href;
@@ -160,8 +160,10 @@ export async function buildBases(shot) {
   }
   if (shot.dewarp) {
     for (const p of parts) {
-      const e = detectPageEdges(p.image, EXPAND);
-      p.image = dewarpByEdges(p.image, e.top, e.bottom);
+      // 글자 줄로 휨을 재고(테두리가 안 보여도 된다), 글자 줄이 적거나 모형이 안 맞으면 쪽 테두리로 편다.
+      const L = lineWarpEdges(p.image, EXPAND);
+      p.image = L.ok ? dewarpByEdges(p.image, L.top, L.bottom, L.fill) : dewarpByEdges(p.image, L.edges.top, L.edges.bottom);
+      p.warpBy = L.ok ? 'lines' : 'edges';
     }
   }
   return parts;

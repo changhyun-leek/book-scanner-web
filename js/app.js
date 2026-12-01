@@ -13,6 +13,8 @@ import {
 const $ = id => document.getElementById(id);
 const TRACE = new URLSearchParams(location.search).has('trace') ? [] : null; // 시험용: ?trace 로 열면 검사 기록을 남긴다
 const S = store.settings;
+// 휜 쪽 펴기 설정. 0.4.0에서 글자 줄 방식으로 바꾸며 이름을 새로 해 기본(켜짐)으로 다시 시작한다(예전 'dewarp'는 테두리 방식 시절 값).
+const DEWARP_KEY = 'dewarpLines';
 const state = {
   doc: null,
   pages: [],
@@ -549,7 +551,7 @@ async function capture(kind, extra = {}) {
       corners,
       layout: effectiveLayout(corners),
       spine: null,
-      dewarp: S.get('dewarp', false),
+      dewarp: S.get(DEWARP_KEY, true),
     };
     const review = kind === 'manual' && S.get('review', true);
     if (review) shot.reviewing = true;
@@ -625,7 +627,7 @@ async function importFiles(files, review) {
       // 종이를 못 찾았으면 종이가 화면을 꽉 채운 사진일 가능성이 높아 거의 전체(2% 안쪽)를 잡는다.
       const corners = r ? r.corners : defaultCorners(c.width, c.height, 0.02);
       if (!r) fullFallback++;
-      const shot = { id: store.uid(), docId, blob, corners, layout: r ? guessLayout(r.corners) : 'single', spine: null, dewarp: S.get('dewarp', false) };
+      const shot = { id: store.uid(), docId, blob, corners, layout: r ? guessLayout(r.corners) : 'single', spine: null, dewarp: S.get(DEWARP_KEY, true) };
       if (review && files.length === 1) shot.reviewing = true;
       await store.put('shots', shot);
       ok++;
@@ -1100,7 +1102,7 @@ function openSettings() {
   $('setReview').checked = S.get('review', true);
   $('setAutoStart').checked = S.get('autoStart', true);
   $('setSound').checked = S.get('sound', true);
-  $('setDewarp').checked = S.get('dewarp', false);
+  $('setDewarp').checked = S.get(DEWARP_KEY, true);
   $('setPdfSize').value = S.get('pdfSize', 'image');
   const ol = $('setOcrLang');
   ol.innerHTML = Object.entries(ocr.OCR_LANGS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
@@ -1134,7 +1136,7 @@ function wire() {
     S.set('review', $('setReview').checked);
     S.set('autoStart', $('setAutoStart').checked);
     S.set('sound', $('setSound').checked);
-    S.set('dewarp', $('setDewarp').checked);
+    S.set(DEWARP_KEY, $('setDewarp').checked);
     S.set('pdfSize', $('setPdfSize').value);
     S.set('ocrLang', $('setOcrLang').value);
   });

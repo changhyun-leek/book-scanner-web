@@ -290,7 +290,8 @@ export function detectPageEdges(img, expandFrac) {
 }
 
 // 열마다 [top, bottom] 구간을 출력 높이에 맞게 늘이거나 줄여 위·아래 테두리를 곧게 편다.
-export function dewarpByEdges(img, top, bottom) {
+// fill([r,g,b])을 주면 사진 범위를 벗어난 곳을 그 색으로 칠한다(안 주면 맨 끝 줄을 늘인다 → 세로 줄무늬).
+export function dewarpByEdges(img, top, bottom, fill = null) {
   const { width: w, height: h, data } = img;
   const spans = Array.from(top, (t, x) => bottom[x] - t);
   const outH = Math.max(2, Math.round(percentile(spans, 0.5)));
@@ -301,6 +302,11 @@ export function dewarpByEdges(img, top, bottom) {
     const k = (bottom[x] - t) / outH;
     for (let y = 0; y < outH; y++) {
       const sy = t + (y + 0.5) * k - 0.5;
+      if (fill && (sy < -0.5 || sy > h - 0.5)) {
+        const o = (y * w + x) * 4;
+        od[o] = fill[0]; od[o + 1] = fill[1]; od[o + 2] = fill[2]; od[o + 3] = 255;
+        continue;
+      }
       const y0 = Math.max(0, Math.min(h - 1, Math.floor(sy)));
       const y1 = Math.min(h - 1, y0 + 1);
       const f = Math.max(0, Math.min(1, sy - y0));
@@ -314,4 +320,299 @@ export function dewarpByEdges(img, top, bottom) {
     }
   }
   return out;
+}
+
+// ── 글자 줄을 따라 휜 쪽 펴기 ──
+// 쪽 테두리가 안 보여도(쪽을 화면 가득 찍었거나 밑에 다른 쪽이 겹침) 본문 글자 줄은 곧아야 한다는 사실로 휨을 잰다.
+// 모형: 편 쪽에서 높이 v인 점은 사진의 열 x에서 y = a(x) + b(x)·v 에 있다.
+//  - 기울어짐은 a의 1차 항, 제본선 쪽으로 말려 들어간 휨은 a의 고차 항이다.
+//  - 말린 부분은 카메라에서 멀어져 작게 찍히므로 위 줄과 아래 줄이 반대로 휜다(b(x) < 1).
+// dewarpByEdges가 쓰는 '위·아래 곡선 사이를 선형으로 잇기'와 같은 꼴이라 위·아래 곡선만 만들어 넘기면 된다.
+
+const LINE_W = 900; // 줄 찾기는 이 폭으로 줄인 회색 그림에서 한다
+
+function grayDown(img, W) {
+  const { width: w, height: h, data } = img;
+  const s = Math.min(1, W / w);
+  const gw = Math.max(1, Math.round(w * s)), gh = Math.max(1, Math.round(h * s));
+  const g = new Float32Array(gw * gh), n = new Float32Array(gw * gh);
+  for (let y = 0; y < h; y++) {
+    const row = Math.min(gh - 1, Math.floor(y * s)) * gw;
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4, k = row + Math.min(gw - 1, Math.floor(x * s));
+      g[k] += lum(data[i], data[i + 1], data[i + 2]);
+      n[k]++;
+    }
+  }
+  for (let k = 0; k < g.length; k++) g[k] /= n[k] || 1;
+  return { g, w: gw, h: gh, s: gw / w };
+}
+
+// 국소 평균보다 확실히 어두운 화소 = 잉크. 조명이 기울어도 흔들리지 않는다.
+function inkMask(g, w, h) {
+  const r = Math.max(8, Math.round(w / 40));
+  const W1 = w + 1, I = new Float64Array(W1 * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) { row += g[y * w + x]; I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + row; }
+  }
+  const m = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+      const mean = (I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0]) / ((y1 - y0) * (x1 - x0));
+      const v = g[y * w + x];
+      if (v < mean * 0.82 && mean - v > 12) m[y * w + x] = 1;
+    }
+  }
+  return m;
+}
+
+// 글자 줄 덩어리(span)를 찾는다. 가로로만 번지게 해서 낱말·글자 사이를 메우고(줄 사이는 그대로),
+// 세로로 1px 깎아 위아래 줄이 획 끝으로 닿은 곳을 끊은 뒤, 가로로 긴 덩어리만 남긴다.
+// 돌려주는 값: [{ xs, ys }] 원래 그림 좌표로, 덩어리 열마다 잉크의 가운데 높이.
+export function findTextSpans(img) {
+  const { g, w, h, s } = grayDown(img, LINE_W);
+  const m = inkMask(g, w, h);
+  const k = Math.max(6, Math.round(w / 45));
+  for (let y = 0; y < h; y++) {
+    const o = y * w;
+    let last = -1;
+    for (let x = 0; x < w; x++) {
+      if (!m[o + x]) continue;
+      if (last >= 0 && x - last > 1 && x - last <= k) m.fill(1, o + last + 1, o + x);
+      last = x;
+    }
+  }
+  const e = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x;
+    e[p] = m[p] & m[p - w] & m[p + w];
+  }
+  const lab = new Int32Array(w * h), stack = new Int32Array(w * h), comps = [];
+  for (let p = 0; p < w * h; p++) {
+    if (!e[p] || lab[p]) continue;
+    const id = comps.length + 1;
+    let sp = 0, x0 = w, x1 = -1, y0 = h, y1 = -1, n = 0;
+    stack[sp++] = p; lab[p] = id;
+    while (sp) {
+      const q = stack[--sp], x = q % w, y = (q - x) / w;
+      n++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && e[q - 1] && !lab[q - 1]) { lab[q - 1] = id; stack[sp++] = q - 1; }
+      if (x < w - 1 && e[q + 1] && !lab[q + 1]) { lab[q + 1] = id; stack[sp++] = q + 1; }
+      if (y > 0 && e[q - w] && !lab[q - w]) { lab[q - w] = id; stack[sp++] = q - w; }
+      if (y < h - 1 && e[q + w] && !lab[q + w]) { lab[q + w] = id; stack[sp++] = q + w; }
+    }
+    comps.push({ id, x0, x1, y0, y1, n });
+  }
+  // 가로로 긴가는 바운딩 상자 대신 열마다의 두께(화소 수 ÷ 폭)로 잰다. 기울어진 줄은 상자가 높아져 떨어져 나갔다.
+  const minW = Math.max(30, w * 0.06);
+  let cand = comps.filter(c => {
+    const bw = c.x1 - c.x0 + 1, t = c.n / bw;
+    return bw >= minW && bw >= t * 4 && t >= 2 && t <= h * 0.05;
+  });
+  // 두 줄이 붙은 덩어리나 그림 조각은 두께가 보통 줄보다 훨씬 두껍다. 가운데 높이가 열마다 튀므로 뺀다.
+  const thick = cand.map(c => c.n / (c.x1 - c.x0 + 1)).sort((a, b) => a - b);
+  const medT = thick.length ? thick[thick.length >> 1] : 0;
+  cand = cand.filter(c => c.n / (c.x1 - c.x0 + 1) <= medT * 1.7);
+  const step = Math.max(2, Math.round(w / 150));
+  const spans = [];
+  for (const c of cand) {
+    const xs = [], ys = [];
+    // 가로로 번진 끝부분 몇 칸은 빼고 잰다.
+    for (let x = c.x0 + 2; x <= c.x1 - 2; x += step) {
+      let sy = 0, cnt = 0;
+      for (let y = c.y0; y <= c.y1; y++) if (lab[y * w + x] === c.id) { sy += y; cnt++; }
+      if (cnt) { xs.push((x + 0.5) / s); ys.push((sy / cnt + 0.5) / s); }
+    }
+    if (xs.length >= 4) spans.push({ xs, ys, thick: c.n / (c.x1 - c.x0 + 1) / s });
+  }
+  return spans;
+}
+
+function solveLinear(A, r) {
+  const n = r.length, M = A.map((row, i) => [...row, r[i]]);
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let i = col + 1; i < n; i++) if (Math.abs(M[i][col]) > Math.abs(M[piv][col])) piv = i;
+    if (Math.abs(M[piv][col]) < 1e-12) return null;
+    [M[col], M[piv]] = [M[piv], M[col]];
+    for (let i = 0; i < n; i++) {
+      if (i === col) continue;
+      const f = M[i][col] / M[col][col];
+      if (f) for (let c = col; c <= n; c++) M[i][c] -= f * M[col][c];
+    }
+  }
+  return M.map((row, i) => row[n] / row[i]);
+}
+
+// 다항식 값과 기울기. t가 [-1, 1] 밖이면 끝에서의 기울기로 곧게 잇는다(글자가 없는 여백에서 고차 항이 튀지 않게).
+function polyAt(c, t) {
+  const te = Math.max(-1, Math.min(1, t));
+  let v = 0, d = 0;
+  for (let i = c.length - 1; i >= 0; i--) { d = d * te + v; v = v * te + c[i]; }
+  return v + d * (t - te);
+}
+
+// spans로 a(x), b(x)를 맞춘다. 덩어리마다 모르는 v(편 높이)가 하나씩 있다.
+// a(0)=0, b(0)=1로 기준을 고정하면(v = 글자 범위 가운데 열에서의 높이) 나머지는 가우스–뉴턴으로 한꺼번에 푼다.
+// 덩어리별 v는 서로 독립이라 슈어 보수로 소거해 작은 연립방정식(계수 개수만큼)만 푼다.
+// (a·b와 v를 번갈아 푸는 방식은 수백 번 돌려도 수렴하지 않았다.)
+// 돌려주는 값: { ok, a, b (열마다), rms(px), n(쓴 덩어리 수), cover(글자 폭 비율), vMin, vMax, why }
+export function fitLineWarp(spans, w, h, { degA = 4, degB = 2 } = {}) {
+  const bad = why => ({ ok: false, why, n: spans.length });
+  if (spans.length < 5) return bad('글자 줄이 적다');
+  let xmin = Infinity, xmax = -Infinity;
+  for (const sp of spans) { xmin = Math.min(xmin, sp.xs[0]); xmax = Math.max(xmax, sp.xs[sp.xs.length - 1]); }
+  const cover = (xmax - xmin) / w;
+  if (cover < 0.4) return bad('글자가 쪽 폭의 일부에만 있다');
+  const xc = (xmin + xmax) / 2, xr = (xmax - xmin) / 2;
+  const T = spans.map(sp => sp.xs.map(x => (x - xc) / xr));
+  const v = spans.map(sp => sp.ys.reduce((s, y) => s + y, 0) / sp.ys.length);
+  const vs = [...v].sort((a, b) => a - b);
+  // 줄이 위아래로 넓게 퍼져 있어야 b(x)를 잴 수 있다. 아니면 b = 1(기울기·휨만).
+  const dB = vs[vs.length - 1] - vs[0] > h * 0.25 ? degB : 0;
+  const P = degA + dB; // 미지 계수: a의 1..degA차, b의 1..dB차
+  const al = new Array(degA + 1).fill(0), be = new Array(dB + 1).fill(0);
+  be[0] = 1;
+  const resid = (j, k) => spans[j].ys[k] - polyAt(al, T[j][k]) - polyAt(be, T[j][k]) * v[j];
+  const spanRms = j => { let s2 = 0; for (let k = 0; k < T[j].length; k++) { const d = resid(j, k); s2 += d * d; } return Math.sqrt(s2 / T[j].length); };
+  let use = spans.map((_, j) => j);
+  const J = new Float64Array(P);
+  for (let round = 0; round < 3; round++) {
+    for (let it = 0; it < 30; it++) {
+      const U = Array.from({ length: P }, () => new Float64Array(P)), g = new Float64Array(P);
+      let maxStep = 0;
+      const Wj = [], Vj = [], gv = [];
+      for (const j of use) {
+        const Wc = new Float64Array(P);
+        let V = 0, gj = 0;
+        const ts = T[j];
+        for (let k = 0; k < ts.length; k++) {
+          const t = ts[k], r = resid(j, k), bt = polyAt(be, t);
+          // r = y − a(t) − b(t)·v 의 계수별 기울기(부호를 뺀 값)
+          let p = t;
+          for (let i = 0; i < degA; i++) { J[i] = p; p *= t; }
+          p = t * v[j];
+          for (let i = 0; i < dB; i++) { J[degA + i] = p; p *= t; }
+          for (let a = 0; a < P; a++) { g[a] += J[a] * r; Wc[a] += J[a] * bt; for (let b = 0; b <= a; b++) U[a][b] += J[a] * J[b]; }
+          V += bt * bt;
+          gj += bt * r;
+        }
+        Wj.push(Wc); Vj.push(V); gv.push(gj);
+      }
+      // 슈어 보수: (U − W V⁻¹ Wᵀ) dθ = g − W V⁻¹ gv
+      const S = Array.from({ length: P }, (_, a) => Array.from({ length: P }, (_, b) => (b <= a ? U[a][b] : U[b][a])));
+      const rhs = Array.from(g);
+      Wj.forEach((Wc, q) => {
+        const iv = 1 / Vj[q];
+        for (let a = 0; a < P; a++) { rhs[a] -= Wc[a] * iv * gv[q]; for (let b = 0; b < P; b++) S[a][b] -= Wc[a] * iv * Wc[b]; }
+      });
+      for (let a = 0; a < P; a++) S[a][a] += 1e-9 * (S[a][a] + 1); // 수치 안정용 아주 작은 감쇠
+      const d = P ? solveLinear(S, rhs) : [];
+      if (!d) return bad('풀 수 없다');
+      for (let i = 0; i < degA; i++) al[i + 1] += d[i];
+      for (let i = 0; i < dB; i++) be[i + 1] += d[degA + i];
+      use.forEach((j, q) => {
+        let wd = 0;
+        for (let a = 0; a < P; a++) wd += Wj[q][a] * d[a];
+        const dv = (gv[q] - wd) / Vj[q];
+        v[j] += dv;
+        maxStep = Math.max(maxStep, Math.abs(dv));
+      });
+      if (maxStep < 1e-3 * (h / 1000)) break;
+    }
+    if (!(polyAt(be, -1) > 0.5 && polyAt(be, 1) > 0.5)) return bad('모형이 뒤집혔다');
+    const rmsJ = use.map(spanRms);
+    const med = [...rmsJ].sort((a, b) => a - b)[rmsJ.length >> 1];
+    const lim = Math.max(3 * med, h * 0.002);
+    const keep = use.filter((_, i) => rmsJ[i] <= lim);
+    if (keep.length === use.length) break;
+    if (keep.length < 5) return bad('맞는 줄이 적다');
+    use = keep;
+  }
+  let s2 = 0, cnt = 0;
+  for (const j of use) for (let k = 0; k < T[j].length; k++) { const d = resid(j, k); s2 += d * d; cnt++; }
+  const rms = Math.sqrt(s2 / cnt);
+  const a = new Float32Array(w), b = new Float32Array(w);
+  for (let x = 0; x < w; x++) {
+    const t = (x + 0.5 - xc) / xr;
+    a[x] = polyAt(al, t);
+    b[x] = Math.max(0.6, Math.min(1.4, polyAt(be, t)));
+  }
+  const vUse = use.map(j => v[j]);
+  const thickU = use.map(j => spans[j].thick || 0).sort((p, q) => p - q);
+  const len = use.reduce((s, j) => s + spans[j].xs[spans[j].xs.length - 1] - spans[j].xs[0], 0) / w;
+  const thick = thickU[thickU.length >> 1];
+  // 본문 쪽이라고 믿을 조건(실사진 21장으로 정함): 판화·포스터·풍경·장식·세로쓰기 쪽은 덩어리가 적거나 짧거나
+  // 모형에서 크게 벗어났다(잔차 ÷ 글자 두께 0.44~0.74). 본문 쪽은 0.11~0.35였다.
+  const info = { rms, n: use.length, cover, len, thick };
+  if (use.length < 8) return { ...info, ok: false, why: '글자 줄이 적다' };
+  if (len < 3) return { ...info, ok: false, why: '글자 줄이 짧다' };
+  if (rms > 0.45 * thick) return { ...info, ok: false, why: '글자 줄이 고르지 않다' };
+  return { ok: true, a, b, ...info, vMin: Math.min(...vUse), vMax: Math.max(...vUse) };
+}
+
+// 종이 색: 가운데 영역에서 밝은 쪽(85번째 백분위) 화소들의 평균.
+export function paperColor(img) {
+  const { width: w, height: h, data } = img;
+  const px = [];
+  const st = Math.max(1, Math.floor(Math.min(w, h) / 80));
+  for (let y = Math.floor(h * 0.2); y < h * 0.8; y += st) for (let x = Math.floor(w * 0.2); x < w * 0.8; x += st) {
+    const i = (y * w + x) * 4;
+    px.push([lum(data[i], data[i + 1], data[i + 2]), data[i], data[i + 1], data[i + 2]]);
+  }
+  if (!px.length) return [255, 255, 255];
+  px.sort((p, q) => p[0] - q[0]);
+  const from = Math.floor(px.length * 0.8), to = Math.max(from + 1, Math.floor(px.length * 0.9));
+  const c = [0, 0, 0];
+  for (let i = from; i < to; i++) for (let k = 0; k < 3; k++) c[k] += px[i][k + 1];
+  return c.map(v => Math.round(v / (to - from)));
+}
+
+// 글자 줄로 위·아래 곡선을 만든다. 실패하면 { ok:false }(부르는 쪽이 테두리 방식으로 넘어간다).
+// 펴낸 쪽의 위·아래 끝(v 범위):
+//  - 쪽 테두리를 찾았고 그 곡선이 모형의 '한 줄'(v가 거의 일정)과 맞으면 테두리에 맞춘다.
+//    테두리 검출은 그림 테나 제목 띠를 테두리로 잡기도 해서(실사진 10·12번), 맞지 않으면 버린다.
+//  - 아니면 원래 모서리(양 끝 열)에 맞춘다.
+//  - 글자 줄이 잘려 나가지 않게 넓히되, 가운데가 사진 밖으로 나가지 않게 한다. 그래도 밖으로 나간 곳은 종이색으로 칠한다(fill).
+export function lineWarpEdges(img, expandFrac) {
+  const { width: w, height: h } = img;
+  const spans = findTextSpans(img);
+  const fit = fitLineWarp(spans, w, h);
+  const edges = detectPageEdges(img, expandFrac);
+  if (!fit.ok) return { ok: false, why: fit.why, edges, fit };
+  const { a, b } = fit;
+  const toV = (y, x) => (y - a[x]) / b[x];
+  const ends = [Math.min(w - 1, Math.round(w * 0.02)), Math.max(0, Math.round(w * 0.98) - 1)];
+  const defTop = (h * expandFrac) / (1 + 2 * expandFrac), defBottom = h - defTop;
+  const vAlong = curve => {
+    const vals = [];
+    for (let x = 0; x < w; x += Math.max(1, Math.floor(w / 200))) vals.push(curve(x));
+    return { mid: percentile(vals, 0.5), spread: percentile(vals, 0.9) - percentile(vals, 0.1) };
+  };
+  const pick = (ok, curve, def) => {
+    if (ok) {
+      const e = vAlong(x => toV(curve[x], x));
+      if (e.spread < h * 0.02) return e.mid;
+    }
+    return (toV(def, ends[0]) + toV(def, ends[1])) / 2;
+  };
+  let v0 = pick(edges.okTop, edges.top, defTop);
+  let v1 = pick(edges.okBottom, edges.bottom, defBottom);
+  // 맨 위·아래 글자 줄은 가운데선에서 글자 두께의 1.5배까지 담는다(쪽 높이 2%로 넓혔더니 아래 책 단면이 딸려 들어왔다).
+  v0 = Math.max(Math.min(v0, fit.vMin - fit.thick * 1.5), vAlong(x => toV(0, x)).mid);
+  v1 = Math.min(Math.max(v1, fit.vMax + fit.thick * 1.5), vAlong(x => toV(h - 1, x)).mid);
+  const top = new Float32Array(w), bottom = new Float32Array(w);
+  let maxShift = 0;
+  for (let x = 0; x < w; x++) {
+    top[x] = a[x] + b[x] * v0;
+    bottom[x] = a[x] + b[x] * v1;
+    maxShift = Math.max(maxShift, Math.abs(top[x] - v0), Math.abs(bottom[x] - v1));
+  }
+  // 모형이 쪽 높이의 15% 넘게 밀어야 한다면 무언가 잘못 잡은 것이다.
+  if (maxShift > h * 0.15 || !(v1 - v0 > h * 0.5)) return { ok: false, why: '휨이 지나치게 크다', edges, fit };
+  return { ok: true, top, bottom, fill: paperColor(img), edges, fit, maxShift };
 }

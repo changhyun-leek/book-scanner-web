@@ -8,7 +8,7 @@ const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 
 const MAX_SIDE = 3200; // 이보다 큰 쪽은 줄여서 읽는다(시간·메모리). 본문 글자 높이가 20px 넘게 남는 크기.
 const IDLE_MS = 90_000; // 이만큼 안 쓰면 일꾼을 닫아 메모리를 돌려준다(아이폰은 메모리가 빠듯하다).
 
-let workerP = null, workerLang = null, idleTimer = null, progressCb = null;
+let workerP = null, workerLang = null, curLang = null, idleTimer = null, progressCb = null;
 
 function base() {
   return new URL('../vendor/tesseract/', import.meta.url).href;
@@ -19,6 +19,7 @@ async function getWorker(lang) {
   if (workerP && workerLang === lang) return workerP;
   if (workerP) close();
   workerLang = lang;
+  curLang = lang;
   const p = (async () => {
     const B = base();
     const mod = await import(B + 'tesseract.esm.min.js');
@@ -57,6 +58,7 @@ export function close() {
   const p = workerP;
   workerP = null;
   workerLang = null;
+  curLang = null;
   p?.then(w => w.terminate(), () => {});
 }
 
@@ -70,6 +72,7 @@ export function progressText(m) {
     case 'initializing api': case 'initializing tesseract': case 'initialized api': case 'initialized tesseract':
       return '글자 읽기를 준비하는 중…';
     case 'recognizing text': return '글자를 읽는 중…' + pct;
+    case 'rechecking korean': return '한글 낱말을 다시 확인하는 중…' + pct;
     default: return null;
   }
 }
@@ -86,14 +89,35 @@ async function shrink(blob) {
   return c;
 }
 
-// 한 장을 읽는다. 돌려주는 값: { text(문단 정리한 글), raw(엔진이 준 그대로), conf(0~100) }
+// 일꾼이 지금 들고 있는 언어를 바꾼다(모델은 이미 받아 둔 것을 다시 여는 것이라 빠르다, PC에서 약 60ms).
+async function useLang(w, lang) {
+  if (curLang === lang) return;
+  await cancellable(w.reinitialize(lang, 1));
+  curLang = lang;
+}
+
+// 한 장을 읽는다. 돌려주는 값: { text(문단 정리한 글), raw(엔진이 준 그대로), conf(0~100), fixed(한국어로 다시 읽어 고친 낱말 수) }
+// 한국어+영어로 읽으면 한글 낱말 몇 개를 영어 글자로 잘못 읽는다(「희게」→「4A」, 「어둡게」→「OFA」). 이런 낱말은 확신도가 낮다
+// (합성 쪽에서 1~68, 진짜 영어 낱말은 95). 한글이 많은 쪽에서 그런 낱말이 있으면 한국어 모델로 한 번 더 읽어 그 자리만 바꿔 끼운다.
+// 한국어 모델만 쓰면 영어 낱말을 망가뜨려서(「Scanner」→「568006『」) 통째로 바꾸지는 않는다.
 export async function recognize(blob, { lang = 'kor+eng', onProgress } = {}) {
   progressCb = onProgress || null;
   try {
     const w = await cancellable(getWorker(lang));
+    await useLang(w, lang);
     const img = await shrink(blob);
-    const { data } = await cancellable(w.recognize(img, {}, { text: true }));
-    return { text: tidyText(data.text || ''), raw: data.text || '', conf: Math.round(data.confidence || 0) };
+    const mix = lang === 'kor+eng';
+    const { data } = await cancellable(w.recognize(img, {}, { text: true, blocks: mix }));
+    let raw = data.text || '', fixed = 0;
+    if (mix && suspectWords(data.blocks).length) {
+      const cb = progressCb;
+      progressCb = m => cb?.(m?.status === 'recognizing text' ? { ...m, status: 'rechecking korean' } : m);
+      await useLang(w, 'kor');
+      const k = await cancellable(w.recognize(img, {}, { text: true }));
+      const m = mergeKorean(raw, data.blocks, k.data.text || '');
+      if (m.fixed) { raw = m.text; fixed = m.fixed; }
+    }
+    return { text: tidyText(raw), raw, conf: Math.round(data.confidence || 0), fixed };
   } finally {
     progressCb = null;
     clearTimeout(idleTimer);
@@ -118,4 +142,89 @@ export function tidyText(raw) {
     if (s) out.push(s);
   }
   return out.join('\n\n');
+}
+
+// ── 한국어+영어 결과의 '영어로 잘못 읽힌 한글 낱말' 바로잡기(DOM 없음, Node 테스트 대상) ──
+const HANGUL = /[가-힣]/, LATIN = /[A-Za-z]/;
+export const SUSPECT_CONF = 80; // 이보다 확신도가 낮은 영어 낱말만 의심한다
+
+function wordsOf(blocks) {
+  const out = [];
+  for (const b of blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) for (const w of l.words || []) out.push(w);
+  return out;
+}
+
+// 한글이 글자의 30% 넘는 쪽에서, 한글 없이 영어 글자가 들어 있고 확신도가 낮은 낱말들
+export function suspectWords(blocks) {
+  const ws = wordsOf(blocks);
+  let han = 0, lat = 0;
+  for (const w of ws) for (const ch of w.text || '') { if (HANGUL.test(ch)) han++; else if (LATIN.test(ch)) lat++; }
+  if (han < (han + lat) * 0.3) return [];
+  return ws.filter(w => LATIN.test(w.text) && !HANGUL.test(w.text) && w.confidence < SUSPECT_CONF);
+}
+
+// 두 글을 글자 단위로 정렬해(편집 거리 역추적) a의 각 글자가 b의 몇 번째 글자와 같은 글자로 짝지어졌는지(-1은 짝 없음) 돌려준다.
+// 쪽 하나(수천 자)면 표가 수백만 칸이라 한 번은 감당한다. 너무 크면 null.
+export function alignChars(a, b, maxCells = 25e6) {
+  const n = a.length, m = b.length;
+  if ((n + 1) * (m + 1) > maxCells) return null;
+  const dir = new Uint8Array((n + 1) * (m + 1)); // 1: 대각선(같음/바꿈), 2: a만 지움, 3: b만 넣음
+  let prev = new Uint32Array(m + 1), cur = new Uint32Array(m + 1);
+  for (let j = 0; j <= m; j++) { prev[j] = j; dir[j] = 3; }
+  for (let i = 1; i <= n; i++) {
+    cur[0] = i; dir[i * (m + 1)] = 2;
+    const ai = a.charCodeAt(i - 1);
+    for (let j = 1; j <= m; j++) {
+      const d = prev[j - 1] + (ai === b.charCodeAt(j - 1) ? 0 : 1), u = prev[j] + 1, l = cur[j - 1] + 1;
+      if (d <= u && d <= l) { cur[j] = d; dir[i * (m + 1) + j] = 1; }
+      else if (u <= l) { cur[j] = u; dir[i * (m + 1) + j] = 2; }
+      else { cur[j] = l; dir[i * (m + 1) + j] = 3; }
+    }
+    [prev, cur] = [cur, prev];
+  }
+  const map = new Int32Array(n).fill(-1);
+  for (let i = n, j = m; i > 0 || j > 0;) {
+    const d = dir[i * (m + 1) + j];
+    if (i > 0 && j > 0 && d === 1) { if (a[i - 1] === b[j - 1]) map[i - 1] = j - 1; i--; j--; }
+    else if (i > 0 && (d === 2 || j === 0)) i--;
+    else j--;
+  }
+  return map;
+}
+
+// 의심 낱말 자리를 한국어 판의 같은 자리 글로 바꾼다. 낱말 목록(blocks)은 의심 낱말을 고르는 데만 쓰고,
+// 바꿀 글은 두 판의 전체 글을 정렬해 얻는다. 엔진의 낱말 목록은 한글을 음절 단위로 쪼개고 상자가 서로 겹쳐서,
+// 그것으로 글을 다시 짜면 음절마다 띄어쓰기가 들어갔다. 원래 글의 띄어쓰기·줄바꿈은 한국어+영어 판을 그대로 둔다.
+export function mergeKorean(mixText, mixBlocks, korText) {
+  const sus = new Set(suspectWords(mixBlocks));
+  if (!sus.size) return { text: mixText, fixed: 0 };
+  // 의심 낱말이 글의 어디에 있는지: 낱말 목록 순서대로 앞에서부터 찾아 나간다.
+  const spans = [];
+  let cur = 0;
+  for (const w of wordsOf(mixBlocks)) {
+    const t = w.text || '';
+    if (!t) continue;
+    const at = mixText.indexOf(t, cur);
+    if (at < 0 || at - cur > 120) continue; // 엉뚱하게 먼 곳과 짝짓지 않는다
+    if (sus.has(w)) spans.push([at, at + t.length]);
+    cur = at + t.length;
+  }
+  if (!spans.length) return { text: mixText, fixed: 0 };
+  const map = alignChars(mixText, korText);
+  if (!map) return { text: mixText, fixed: 0 };
+  let out = '', last = 0, fixed = 0;
+  for (const [s, e] of spans) {
+    let l = s - 1;
+    while (l >= 0 && map[l] < 0) l--;
+    let r = e;
+    while (r < mixText.length && map[r] < 0) r++;
+    const kFrom = l >= 0 ? map[l] + 1 : 0, kTo = r < mixText.length ? map[r] : korText.length;
+    const rep = korText.slice(kFrom, kTo).trim();
+    const ok = rep && HANGUL.test(rep) && !LATIN.test(rep) && !/\n/.test(rep) && rep.length <= (e - s) + 6;
+    if (!ok) continue;
+    out += mixText.slice(last, s) + rep;
+    last = e;
+    fixed++;
+  }
+  return { text: out + mixText.slice(last), fixed };
 }

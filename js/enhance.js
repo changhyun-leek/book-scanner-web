@@ -457,27 +457,30 @@ function windowRows(N, w, h, r, step, onRow) {
 }
 
 // 쪽 전체 통계: 잉크 밝기 M, 국소 표준편차의 98백분위 R
-export function binarizeStats(N, w, h, r = binarizeRadius(w, h)) {
+// skip(x, y)이 참인 곳(테두리에 붙은 책상·책 단면 띠)은 빼고 잰다. 짙은 띠가 0.5%만 넘어도 M이 띠 밝기로 내려가
+// 본문 획이 종이로 날아갔다(실사진 24번, 휜 쪽 펴기로 아래 책 단면이 함께 잘려 들어온 경우).
+export function binarizeStats(N, w, h, r = binarizeRadius(w, h), skip = null) {
   const { minContrast, minR } = BINARIZE;
   const hist = new Uint32Array(256);
   let n = 0;
-  for (let i = 0; i < N.length; i += 3) { hist[N[i]]++; n++; }
+  if (!skip) for (let i = 0; i < N.length; i += 3) { hist[N[i]]++; n++; }
+  else for (let y = 0; y < h; y++) for (let x = y % 3; x < w; x += 3) if (!skip(x, y)) { hist[N[y * w + x]]++; n++; }
   let acc = 0, M = 0;
   for (; M < 255; M++) { acc += hist[M]; if (acc >= n * 0.005) break; }
   M = Math.min(M, 255 - minContrast);
   const sh = new Uint32Array(129);
   let sn = 0;
-  windowRows(N, w, h, r, 4, (y, m, sd) => { for (let x = 0; x < w; x += 4) { sh[Math.min(128, sd[x] | 0)]++; sn++; } });
+  windowRows(N, w, h, r, 4, (y, m, sd) => { for (let x = 0; x < w; x += 4) { if (skip && skip(x, y)) continue; sh[Math.min(128, sd[x] | 0)]++; sn++; } });
   acc = 0;
   let R = 128;
   for (let b = 128; b > 0; b--) { acc += sh[b]; if (acc >= sn * 0.02) { R = b; break; } }
   return { M, R: Math.max(minR, R) };
 }
 
-export function binarizeRows(N, w, h, onRow) {
+export function binarizeRows(N, w, h, onRow, skip = null) {
   const r = binarizeRadius(w, h);
   const { k, lo, hi, slope } = BINARIZE;
-  const { M, R } = binarizeStats(N, w, h, r);
+  const { M, R } = binarizeStats(N, w, h, r, skip);
   const out = new Uint8ClampedArray(w);
   windowRows(N, w, h, r, 1, (y, m, sd) => {
     const o = y * w;
@@ -541,6 +544,7 @@ export function applyFilter(img, mode) {
   const [fr, fg, fb] = bal;
   // 원근 보정이 쪽 바깥(책상)을 가장자리에 한두 줄 집어 오는 일이 잦아, 바깥 테두리(긴 변의 0.3%, 최소 2px)는 희게 둔다.
   const rim = Math.max(2, Math.round(Math.max(w, h) * 0.003));
+  const skip = junk ? (x, y) => junk.cells[((y / junk.f) | 0) * junk.cw + ((x / junk.f) | 0)] === 1 : null;
   binarizeRows(N, w, h, (y, bwRow) => {
     if (grid) gridRow(grid, y, w, alpha);
     if (grid) gridRow(bg, y, w, row);
@@ -570,7 +574,7 @@ export function applyFilter(img, mode) {
       data[i + 1] = gg * ia + v * (1 - ia);
       data[i + 2] = b * ia + v * (1 - ia);
     }
-  });
+  }, skip);
   return img;
 }
 
