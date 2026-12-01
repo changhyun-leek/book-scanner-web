@@ -1,5 +1,5 @@
 // 오프라인에서도 열리도록 앱 파일을 캐시한다. 코드를 고치면 VERSION을 올린다(배포 워크플로가 커밋 SHA로 바꿔 넣는다).
-const VERSION = 'c93584157d7c';
+const VERSION = '2583bda033cb';
 const CACHE = 'bookscan-' + VERSION;
 const SHELL = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',

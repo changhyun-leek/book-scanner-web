@@ -61,7 +61,7 @@ button { cursor: pointer; }
 #flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity .25s; }
 #flash.on { opacity: .85; transition: none; }
 .cam-msg { position: absolute; left: 50%; top: calc(var(--safe-t) + 74px); transform: translateX(-50%); padding: 6px 12px;
-  border-radius: 999px; background: rgba(0, 0, 0, .55); font-size: 14px; white-space: nowrap; }
+  border-radius: 14px; background: rgba(0, 0, 0, .55); font-size: 14px; width: max-content; max-width: 88vw; text-align: center; line-height: 1.45; }
 .cam-msg:empty { display: none; }
 .cam-top { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; justify-content: space-between;
   padding: calc(var(--safe-t) + 8px) 10px 8px; background: linear-gradient(rgba(0,0,0,.55), transparent); }
