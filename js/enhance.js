@@ -184,6 +184,7 @@ export const AUTO = {
   colorS: 0.25, // 채도 기준 (max-min)/max
   colorFrac: 0.1, // 블록의 컬러 화소 비율
   colorEdge: 0.3,
+  colorPaper: 0.6, // 종이가 이만큼 넘는 블록의 컬러는 그림이 아니라 색 잉크(빨간 펜·색 인쇄 글자)로 본다
   textEdge: 0.08, // 이 이상이면 글자가 있는 블록으로 센다(쪽 전체 사진 판정용)
   minComponent: 4, // 그림 덩어리 최소 블록 수
   photoArea: 0.25, // 그림이 쪽의 이만큼 넘고
@@ -270,7 +271,9 @@ export function analyzeBlocks(img, bg, bal, withStats = false) {
   for (let k = 0; k < nb; k++) {
     const n = cnt[k] || 1;
     const m = mid[k] / n, d = dark[k] / n, c = col[k] / n, p = paper[k] / n, e = edge[k] / n;
-    if (c >= AUTO.colorFrac && e < AUTO.colorEdge) pic[k] = 2;
+    // 빨간 펜 동그라미가 블록의 10%를 넘으면 컬러 그림으로 세어져, 둘레에 회색 네모가 생기고 동그라미 일부만 빨갛게 남았다(실사진 20번).
+    // 펜 획 블록은 대부분 종이(20번 중앙값 76%), 컬러 사진 블록은 종이가 적다(38번 10%, 11번 19%).
+    if (c >= AUTO.colorFrac && e < AUTO.colorEdge && p < AUTO.colorPaper) pic[k] = 2;
     else if ((m >= AUTO.picMid && p < AUTO.picPaper && e < AUTO.picEdge) || (m + d >= AUTO.picInk && e < AUTO.inkEdge)) pic[k] = 1;
     if (e >= AUTO.textEdge) text[k] = 1;
   }
@@ -494,6 +497,59 @@ export function binarizeRows(N, w, h, onRow, skip = null) {
   });
 }
 
+// 색 잉크: 종이 색을 맞춘 뒤 채도(최대−최소)가 chroma 이상이고 최대의 sat배 이상이며 종이보다 어두운(maxN 미만) 화소.
+// 검은 글자 획 가장자리의 색 번짐은 채도 절대값이 작아 걸리지 않는다. 쪽에서 minFrac 넘게 있을 때만 쓴다.
+// 색상각 brownLo~brownHi(주황·갈색·노랑)는 뺀다. 갈색·세피아 잉크(옛 책·필사본, 실사진 47·02번)와 누렇게 바랜 종이 얼룩까지
+// 컬러로 남았기 때문이다. 빨간 펜(약 350°)·파란 펜(약 220°)·초록은 그대로 살린다.
+export const INK = { chroma: 45, sat: 0.3, maxN: 200, minFrac: 0.0003, brownLo: 20, brownHi: 65 };
+
+// 외톨이 화소(잡티)를 지우고(3×3 이웃 3개 미만), 획 가장자리의 옅은 테가 회색으로 남지 않게 조금 넓힌다.
+// 잉크가 있는 상자(box = [x0, y0, x1, y1], 끝 포함) 안에서만, 행 순서로 돈다. 쪽 전체를 세로로 훑으면 큰 쪽에서 0.6초쯤 더 걸렸다.
+// 결과는 입력 배열 m에 다시 쓰고(큰 쪽에서 메모리 아끼기), 잉크가 있는 행 표시(rows)를 함께 돌려준다.
+function inkMask(m, w, h, box) {
+  const r = Math.max(1, Math.round(Math.max(w, h) / 1000));
+  // 이웃을 세는 범위(c*)와, 넓히기까지 담는 범위(x0~x1: 좌우로 r 더)
+  const cx0 = Math.max(1, box[0]), cx1 = Math.min(w - 2, box[2]);
+  const cy0 = Math.max(1, box[1]), cy1 = Math.min(h - 2, box[3]);
+  const rows = new Uint8Array(h);
+  if (cx1 < cx0 || cy1 < cy0) { m.fill(0); return { mask: m, rows }; }
+  const x0 = Math.max(0, cx0 - r), x1 = Math.min(w - 1, cx1 + r);
+  const bw = x1 - x0 + 1, bh = cy1 - cy0 + 1 + 2 * r;
+  // 1) 외톨이 지우기 + 가로 넓히기 → t (넓힌 상자 크기, 위아래 r줄 여유)
+  const t = new Uint8Array(bw * bh);
+  const k = new Uint8Array(bw);
+  for (let y = cy0; y <= cy1; y++) {
+    let any = false;
+    k.fill(0);
+    for (let x = cx0; x <= cx1; x++) {
+      const p = y * w + x;
+      if (!m[p]) continue;
+      const n = m[p - w - 1] + m[p - w] + m[p - w + 1] + m[p - 1] + m[p + 1] + m[p + w - 1] + m[p + w] + m[p + w + 1];
+      if (n >= 3) { k[x - x0] = 1; any = true; }
+    }
+    if (!any) continue;
+    const o = (y - cy0 + r) * bw;
+    let last = -1e9;
+    for (let x = 0; x < bw; x++) { if (k[x]) last = x; if (x - last <= r) t[o + x] = 1; }
+    last = 1e9;
+    for (let x = bw - 1; x >= 0; x--) { if (k[x]) last = x; if (last - x <= r) t[o + x] = 1; }
+  }
+  // 2) 세로 넓히기: 결과 행 y는 t의 y−r..y+r 행을 OR한 것
+  m.fill(0);
+  for (let y = Math.max(0, cy0 - r); y <= Math.min(h - 1, cy1 + r); y++) {
+    const o = y * w + x0;
+    let any = false;
+    for (let d = -r; d <= r; d++) {
+      const ty = y + d - cy0 + r;
+      if (ty < 0 || ty >= bh) continue;
+      const to = ty * bw;
+      for (let x = 0; x < bw; x++) if (t[to + x]) { m[o + x] = 1; any = true; }
+    }
+    if (any) rows[y] = 1;
+  }
+  return { mask: m, rows };
+}
+
 const PAPER_LIFT = 185; // 그림 부분에서 이 밝기부터 흰색 쪽으로 민다(185~230 사이 부드럽게)
 
 // 자동 필터의 판정만 한다(시험·디버그용으로도 쓴다). bg·bal을 안 주면 applyFilter와 같은 방법으로 구한다.
@@ -528,14 +584,41 @@ export function applyFilter(img, mode) {
 
   // 흑백(및 자동의 글자 부분)
   const N = new Uint8ClampedArray(w * h);
+  // 자동에서는 채도 높은 잉크(빨간·파란 펜, 색 인쇄 글자)를 흑백으로 바꾸지 않고 색을 살린다.
+  let ink = mode === 'auto' ? new Uint8Array(w * h) : null, inkN = 0;
+  const box = [w, h, -1, -1];
+  const [br, bgn, bb] = bal;
+  const balHi = Math.max(br, bgn, bb), balLo = Math.min(br, bgn, bb);
   for (let y = 0; y < h; y++) {
     gridRow(bg, y, w, row);
     const o = y * w;
     for (let x = 0; x < w; x++) {
       const i = (o + x) * 4;
-      N[o + x] = lum(data[i], data[i + 1], data[i + 2]) * gainOf(row[x]);
+      const g = gainOf(row[x]);
+      N[o + x] = lum(data[i], data[i + 1], data[i + 2]) * g;
+      if (ink) {
+        // 먼저 싼 상한으로 거른다: 맞춘 뒤 채도는 g·(원래 최대·balHi − 원래 최소·balLo)를 넘지 못한다(종이·검은 글자 대부분이 여기서 빠진다).
+        const R = data[i], G = data[i + 1], Bl = data[i + 2];
+        const hi = R > G ? (R > Bl ? R : Bl) : (G > Bl ? G : Bl), lo = R < G ? (R < Bl ? R : Bl) : (G < Bl ? G : Bl);
+        if (g * (hi * balHi - lo * balLo) < INK.chroma) continue;
+        const r = data[i] * g * br, gg = data[i + 1] * g * bgn, b = data[i + 2] * g * bb;
+        const mx = r > gg ? (r > b ? r : b) : (gg > b ? gg : b);
+        const mn = r < gg ? (r < b ? r : b) : (gg < b ? gg : b);
+        if (mx - mn >= INK.chroma && mx - mn >= INK.sat * mx && lum(r, gg, b) < INK.maxN) {
+          let hue = Math.atan2(1.7320508 * (gg - b), 2 * r - gg - b) * 57.29578;
+          if (hue < 0) hue += 360;
+          if (hue < INK.brownLo || hue > INK.brownHi) {
+            ink[o + x] = 1; inkN++;
+            if (x < box[0]) box[0] = x; if (x > box[2]) box[2] = x;
+            if (y < box[1]) box[1] = y; if (y > box[3]) box[3] = y;
+          }
+        }
+      }
     }
   }
+  const inkM = ink && inkN >= w * h * INK.minFrac ? inkMask(ink, w, h, box) : null;
+  ink = inkM && inkM.mask;
+  const inkRows = inkM && inkM.rows;
   const junk = borderJunk(N, w, h);
   const B = mask ? Math.max(8, Math.round(Math.max(w, h) / AUTO.blocksAcross)) : 0;
   const grid = mask ? { small: mask, bw: Math.ceil(w / B), bh: Math.ceil(h / B), B } : null;
@@ -547,7 +630,8 @@ export function applyFilter(img, mode) {
   const skip = junk ? (x, y) => junk.cells[((y / junk.f) | 0) * junk.cw + ((x / junk.f) | 0)] === 1 : null;
   binarizeRows(N, w, h, (y, bwRow) => {
     if (grid) gridRow(grid, y, w, alpha);
-    if (grid) gridRow(bg, y, w, row);
+    const inkRow = ink && inkRows[y] === 1;
+    if (grid || inkRow) gridRow(bg, y, w, row);
     const o = y * w;
     const jy = junk ? ((y / junk.f) | 0) * junk.cw : 0;
     const rimRow = y < rim || y >= h - rim;
@@ -555,7 +639,7 @@ export function applyFilter(img, mode) {
       const i = (o + x) * 4;
       if (rimRow || x < rim || x >= w - rim || (junk && junk.cells[jy + ((x / junk.f) | 0)])) { data[i] = data[i + 1] = data[i + 2] = 255; continue; }
       const v = bwRow[x];
-      const a = grid ? alpha[x] : 0;
+      const a = inkRow && ink[o + x] ? 1 : grid ? alpha[x] : 0;
       if (a <= 0.001) { data[i] = data[i + 1] = data[i + 2] = v; continue; }
       // 그림 부분은 컬러 문서처럼(종이만 희게, 색과 계조는 살림) 그리고 경계는 섞는다.
       const g = gainOf(row[x]);
