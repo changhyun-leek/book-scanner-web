@@ -99,7 +99,8 @@ button { cursor: pointer; }
 .editor-host { position: relative; flex: 1; min-height: 0; margin: 6px; }
 .edit-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; padding: 10px 12px calc(var(--safe-b) + 12px); }
 .toggle { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; font-size: 15px; }
-.toggle input { width: 22px; height: 22px; accent-color: var(--accent); }
+.toggle[hidden] { display: none; }
+.toggle input { width: 22px; height: 22px; flex: none; accent-color: var(--accent); }
 
 /* 두 쪽 나누기 */
 .split-stage { position: relative; flex: 1; min-height: 0; margin: 10px; display: flex; align-items: center; justify-content: center; touch-action: none; }

@@ -6,8 +6,14 @@ export { guessLayout, quadCheck } from './book.js';
 
 export const ML_BASE = new URL('../vendor/scanic-ml/', import.meta.url).href;
 export const EXPAND = 0.05; // 휜 쪽 펴기 때 위아래로 더 잘라 오는 비율
-const MAX_SIDE = 3200; // 쪽 이미지 긴 변 상한(책 한 쪽 기준 300dpi 남짓)
 export const MAX_SRC_PIXELS = 16e6; // iOS 캔버스 한도(16.7M 화소) 아래로
+// 화질 설정. 찍은 사진(shot) → 바탕(base: 펴고 자른 쪽) → 최종 쪽(crisp: 흑백 글자 / photo: 컬러)으로 JPEG를 세 번 거치므로
+// 손실이 쌓인다. 0.6.0에서 올렸다(옛 값 0.93 / 0.92 / 0.92 / 0.88, 미리보기 360px, 긴 변 3200px).
+//  - 측정(같은 사진을 단계마다 PNG로 돌린 기준과 비교): 최종 쪽 PSNR 2~3dB 오름, 자동 흑백에서 기준과 흑백이 뒤집힌 화소 약 절반.
+//  - shot·base는 기기 안에만 두는 중간 파일이라 높게, 내보내는 최종 쪽은 크기와 맞바꿔 조금 낮게 둔다.
+//  - 미리보기(목록)는 아이폰에서 칸이 약 360×510 기기 화소로 보여 360px이면 1.4배 늘려 흐렸다.
+//  - 긴 변 상한 3200px은 12MP(4032×3024) 프레임을 꽉 채운 한 쪽을 0.8배로 줄였다. 카메라 긴 변과 같게 둔다.
+export const QUALITY = { shot: 0.96, base: 0.97, crisp: 0.95, photo: 0.93, thumb: 0.82, thumbSide: 720, maxSide: 4032 };
 
 const scanner = new Scanner();
 
@@ -127,7 +133,7 @@ export function scaleCorners(c, s) {
 async function extract(src, corners) {
   const r = await extractDocument(src, corners, { output: 'canvas' });
   if (!r.success || !r.output) throw new Error('잘라내기에 실패했습니다');
-  return limit(r.output, MAX_SIDE);
+  return limit(r.output, QUALITY.maxSide);
 }
 
 // 두 쪽 나누기 화면에 보여 줄 펼친 면과 자동으로 찾은 제본선 위치(가로 비율).
@@ -191,8 +197,8 @@ export async function renderPage(page) {
   }
   // 흑백 글자는 JPEG 손실이 획 가장자리에 얼룩으로 남기 쉬워 조금 더 높은 화질로 저장한다(OCR용).
   const crisp = page.filter === 'bw' || (page.filter === 'auto' && page.autoKind !== 'photo');
-  page.out = await toBlob(c, crisp ? 0.92 : 0.88);
-  page.thumb = await toBlob(limit(c, 360), 0.8);
+  page.out = await toBlob(c, crisp ? QUALITY.crisp : QUALITY.photo);
+  page.thumb = await toBlob(limit(c, QUALITY.thumbSide), QUALITY.thumb);
   page.w = c.width;
   page.h = c.height;
   return page;

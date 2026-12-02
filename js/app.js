@@ -4,10 +4,11 @@ import { FILTERS, AUTO_KINDS } from './enhance.js';
 import * as ocr from './ocr.js';
 import {
   loadCanvas, toBlob, makeCanvas, detect, detectBest, defaultCorners, grabFrame,
-  buildBases, renderPage, spreadPreview, imageToCanvas, guessLayout, quadCheck,
+  buildBases, renderPage, spreadPreview, imageToCanvas, guessLayout, quadCheck, QUALITY,
 } from './pipeline.js';
 import {
-  AutoShooter, QuadSmoother, PHASE_MSG, alignedDiff, downsampleGray, sharpness, quadDistance, quadPoint, pageSignature,
+  AutoShooter, QuadSmoother, OverlayStabilizer, AUTO_SHOT, PHASE_MSG, alignedDiff, downsampleGray, sharpness, quadDistance, quadPoint,
+  pageSignature, sigDistance,
 } from './autocap.js';
 
 const $ = id => document.getElementById(id);
@@ -15,6 +16,8 @@ const TRACE = new URLSearchParams(location.search).has('trace') ? [] : null; // 
 const S = store.settings;
 // 휜 쪽 펴기 설정. 0.4.0에서 글자 줄 방식으로 바꾸며 이름을 새로 해 기본(켜짐)으로 다시 시작한다(예전 'dewarp'는 테두리 방식 시절 값).
 const DEWARP_KEY = 'dewarpLines';
+const OUTLINE_KEY = 'showOutline'; // 카메라 화면에 종이 테두리 보이기(0.6.0, 기본 켜짐)
+const PHOTO_KEY = 'photoCapture'; // 지원하는 브라우저에서 사진 품질로 찍기(0.6.0, 기본 켜짐)
 const state = {
   doc: null,
   pages: [],
@@ -164,7 +167,7 @@ async function processShot(shotId) {
       side: part.side,
       filter: prev?.filter || S.get('filter', 'auto'),
       rotate: prev?.rotate || 0,
-      base: await toBlob(imageToCanvas(part.image), 0.92),
+      base: await toBlob(imageToCanvas(part.image), QUALITY.base),
     };
     await renderPage(page);
     fresh.push(page);
@@ -268,6 +271,8 @@ function shutterSound() {
 const cam = {
   stream: null, track: null, gen: 0, running: false, capturing: false, auto: false, torch: false,
   det: null, rawPrev: null, smoother: new QuadSmoother(), shooter: new AutoShooter(),
+  overlay: new OverlayStabilizer(), ovRaf: 0, outline: true, // 화면에 그리는 종이 테두리(판단과 따로 안정시킨다)
+  ic: null, photoOk: false, photoSettings: null, photoFails: 0, // 사진 품질로 찍기(ImageCapture)
   prevScene: null, lastDetAt: 0, detMs: 150, mlBroken: false, mlReady: false,
   ana: makeCanvas(1, 1), sharpCv: makeCanvas(128, 128), sigCv: makeCanvas(1, 1),
   shots: [], // 이번 촬영에서 찍은 사진(되돌리기용): {id, url, scene, sig}
@@ -287,6 +292,7 @@ async function openCamera(doc) {
   updateShotUi();
   segSet($('layoutSeg'), S.get('layout', 'auto'));
   cam.auto = S.get('autoStart', true);
+  cam.outline = S.get(OUTLINE_KEY, true);
   $('autoBtn').classList.toggle('on', cam.auto);
   $('shutter').classList.toggle('auto', cam.auto);
   cam.shooter.reset();
@@ -335,6 +341,8 @@ async function startCamera() {
   try { await cam.track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch {}
   msg.textContent = cam.mlReady ? '' : 'AI 모서리 찾기 준비 중…';
   cam.smoother.reset();
+  cam.overlay.reset();
+  preparePhoto(video, gen);
   cam.prevScene = null;
   cam.rawPrev = null;
   cam.det = null;
@@ -346,6 +354,9 @@ function stopCamera() {
   cam.stream?.getTracks().forEach(t => t.stop());
   cam.stream = cam.track = null;
   cam.det = null;
+  cam.ic = null;
+  cam.overlay.reset();
+  requestOverlay();
   cam.torch = false;
   $('torch').classList.remove('on');
   const v = $('video');
@@ -423,6 +434,7 @@ async function tick() {
     quadMove = raw && cam.rawPrev ? quadDistance(raw, cam.rawPrev, diag) : 0;
     cam.rawPrev = raw;
     cam.det = cam.smoother.update(raw, now, diag);
+    cam.overlay.push(raw, now, diag);
     if (cam.mlReady || cam.mlBroken) {
       if ($('camMsg').textContent.startsWith('AI 모서리')) $('camMsg').textContent = '';
     }
@@ -457,7 +469,7 @@ async function tick() {
   }
   cam.phase = r.phase;
   if (TRACE) TRACE.push({ t: Math.round(now), phase: r.phase, motion: +motion.toFixed(4), move: +quadMove.toFixed(4), sharp: Math.round(sharp), det: !!cam.det, ml: cam.mlReady, detMs: Math.round(cam.detMs) });
-  drawOverlay();
+  requestOverlay();
   $('autoRing').style.strokeDashoffset = String(226 * (1 - (r.progress || 0)));
   const m = $('camMsg');
   if (!cam.capturing && !m.textContent.startsWith('AI 모서리')) {
@@ -483,7 +495,17 @@ function scaleQuad(c, k) {
   return { topLeft: f(c.topLeft), topRight: f(c.topRight), bottomRight: f(c.bottomRight), bottomLeft: f(c.bottomLeft) };
 }
 
-function drawOverlay() {
+// 종이 테두리는 검사 고리(0.1초)와 따로 화면 주기(requestAnimationFrame)로 그린다. 움직이거나 흐려지는 동안만 이어 그린다.
+function requestOverlay() {
+  if (cam.ovRaf) return;
+  cam.ovRaf = requestAnimationFrame(t => {
+    cam.ovRaf = 0;
+    if (drawOverlay(t)) requestOverlay();
+  });
+}
+
+// 반환값: 다음 화면도 그려야 하면 참
+function drawOverlay(t = performance.now()) {
   const video = $('video');
   const cv = $('overlay');
   const dpr = window.devicePixelRatio || 1;
@@ -495,22 +517,24 @@ function drawOverlay() {
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cw, ch);
-  if (!cam.det || !video.videoWidth) return;
+  if (!cam.stream || !video.videoWidth || !cam.outline) return false;
   const vw = video.videoWidth, vh = video.videoHeight;
+  const f = cam.overlay.frame(t, Math.hypot(vw, vh));
+  if (!f.quad) return f.busy;
   const k = Math.min(cw / vw, ch / vh);
   const ox = (cw - vw * k) / 2, oy = (ch - vh * k) / 2;
   const P = p => [ox + p.x * k, oy + p.y * k];
-  const c = cam.det;
+  const c = f.quad;
   const color = { wait: '#3ccf7a', same: '#3ccf7a', steady: '#4f8dff', focus: '#4f8dff', manual: '#4f8dff', fire: '#ffffff' }[cam.phase] || '#ffcc33';
+  // 안을 칠하지 않고 가는 선만 긋는다(칠한 면이 흔들릴 때 가장 거슬렸다).
+  ctx.globalAlpha = 0.9 * f.alpha;
   ctx.beginPath();
   ctx.moveTo(...P(c.topLeft));
   ctx.lineTo(...P(c.topRight));
   ctx.lineTo(...P(c.bottomRight));
   ctx.lineTo(...P(c.bottomLeft));
   ctx.closePath();
-  ctx.fillStyle = cam.phase === 'wait' || cam.phase === 'same' ? 'rgba(60,207,122,.14)' : 'rgba(47,111,222,.16)';
-  ctx.fill();
-  ctx.lineWidth = 3;
+  ctx.lineWidth = 2;
   ctx.strokeStyle = color;
   ctx.stroke();
   if (effectiveLayout(c) === 'spread') {
@@ -524,26 +548,111 @@ function drawOverlay() {
   }
 }
 
+// 사진 품질로 찍기. 브라우저가 ImageCapture.takePhoto를 지원하면 카메라의 사진 처리를 거친 정지 사진을 받는다.
+// 영상 프레임보다 해상도가 높을 수 있다(아이폰 Safari 영상은 720p~1080p로 나온다는 보고가 많다).
+// 카메라를 켤 때 사진 크기를 미리 물어 영상보다 STILL_GAIN배 넘게 크지 않으면 이 카메라에서는 쓰지 않는다(느리기만 하다).
+const STILL_GAIN = 1.2;
+async function preparePhoto(video, gen) {
+  cam.ic = null;
+  cam.photoOk = false;
+  cam.photoSettings = null;
+  cam.photoFails = 0;
+  if (!S.get(PHOTO_KEY, true) || typeof ImageCapture !== 'function' || !cam.track) return;
+  try {
+    const ic = new ImageCapture(cam.track);
+    let pc = null;
+    try { pc = await ic.getPhotoCapabilities(); } catch {}
+    if (gen !== cam.gen) return;
+    const mw = pc?.imageWidth?.max, mh = pc?.imageHeight?.max;
+    const frame = video.videoWidth * video.videoHeight;
+    if (mw && mh && mw * mh < frame * STILL_GAIN) return; // 사진이 영상보다 크지 않다
+    cam.ic = ic;
+    cam.photoSettings = mw && mh ? { imageWidth: mw, imageHeight: mh } : null;
+    cam.photoOk = true; // 크기를 모르면 한 번 찍어 보고 정한다
+  } catch (e) { console.warn('ImageCapture', e); }
+}
+
+// 다음 경우엔 null을 돌려주고 셔터 순간의 영상 프레임을 쓴다: 지원 안 함·설정에서 끔·3초 넘게 걸림·화면 비율이 영상과
+// 다름(모서리 좌표를 옮길 수 없음)·영상보다 크지 않음·받는 사이 쪽이 바뀜(셔터 순간과 쪽 서명이 다름).
+// 기기 탓으로 두 번 못 쓰면(시간 초과·오류) 이 카메라에서는 더 시도하지 않는다.
+async function takeStill(video, quad, sig0) {
+  const ic = cam.ic;
+  if (!cam.photoOk || !ic || !S.get(PHOTO_KEY, true)) return null;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  let fail = '';
+  try {
+    $('camMsg').textContent = '사진을 받는 중… 잠깐 그대로 두세요';
+    const settings = cam.photoSettings;
+    const p = ic.takePhoto(settings || undefined).catch(e => {
+      if (!settings) throw e;
+      cam.photoSettings = null; // 가장 큰 크기를 거절하면 기본 크기로 다시
+      return ic.takePhoto();
+    });
+    p.catch(() => {}); // 시간이 넘은 뒤 실패해도 조용히
+    const blob = await Promise.race([p, sleep(3000).then(() => null)]);
+    if (!blob?.size) { fail = 'timeout'; return null; }
+    const c = await loadCanvas(blob);
+    const k = c.width / vw;
+    const drop = () => { c.width = c.height = 0; return null; };
+    if (Math.abs(c.height / vh - k) / k > 0.02 || c.width * c.height < vw * vh * STILL_GAIN) {
+      cam.photoOk = false; // 비율이 다르거나 크지 않다: 이 카메라에서는 그만 쓴다
+      return drop();
+    }
+    if (sig0 && quad && !(sigDistance(sig0, stillSignature(c, scaleQuad(quad, k))) < AUTO_SHOT.sameSig)) return drop(); // 쪽을 넘기기 시작했다
+    cam.photoFails = 0;
+    return { canvas: c, k, blob: c.scaled || blob.type !== 'image/jpeg' ? null : blob };
+  } catch (e) {
+    console.warn('takePhoto', e);
+    fail = e?.name || 'error';
+    return null;
+  } finally {
+    if (fail && ++cam.photoFails >= 2) cam.photoOk = false;
+  }
+}
+
+// 정지 사진의 쪽 서명(liveSignature와 같은 방법, 긴 변 720)
+function stillSignature(c, quad) {
+  const s = Math.min(1, 720 / Math.max(c.width, c.height));
+  const w = Math.round(c.width * s), h = Math.round(c.height * s);
+  const cv = makeCanvas(w, h);
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(c, 0, 0, w, h);
+  return pageSignature(ctx.getImageData(0, 0, w, h).data, w, h, scaleQuad(quad, s));
+}
+
 async function capture(kind, extra = {}) {
   if (cam.capturing) return;
   const video = $('video');
   if (!video.videoWidth || !state.doc) return;
   const docId = state.doc.id; // 저장하는 동안 화면이 바뀌어도 찍은 문서에 넣는다
   cam.capturing = true;
-  const flash = $('flash');
-  flash.classList.add('on');
-  setTimeout(() => flash.classList.remove('on'), 60);
-  shutterSound();
   try {
-    const { canvas: c, s } = grabFrame(video);
-    const live = cam.det ? scaleQuad(cam.det, s) : null;
+    const frame = grabFrame(video); // 셔터 순간의 프레임(사진 품질로 못 찍으면 이것을 쓴다)
+    const quad0 = cam.det;
+    const sig0 = extra.sig || liveSignature(video, quad0);
+    const still = await takeStill(video, quad0, sig0);
+    // 그림을 손에 넣은 뒤에 번쩍임·소리를 낸다(사진을 받는 동안 쪽을 넘기지 않게).
+    const flash = $('flash');
+    flash.classList.add('on');
+    setTimeout(() => flash.classList.remove('on'), 60);
+    shutterSound();
+    let c, s, kept = null;
+    if (still) {
+      ({ canvas: c, k: s, blob: kept } = still);
+      frame.canvas.width = frame.canvas.height = 0; // 큰 캔버스 메모리를 바로 돌려준다
+    } else {
+      ({ canvas: c, s } = frame);
+    }
+    // 실제로 저장한 그림의 크기를 보여 준다(사진 품질로 찍었는지, 영상 프레임인지).
+    $('camRes').textContent = still ? `사진 ${c.width}×${c.height}` : `영상 ${video.videoWidth}×${video.videoHeight}`;
+    const live = quad0 ? scaleQuad(quad0, s) : null;
     // 찍은 그 프레임에서 AI로 한 번 더 찾아 모서리를 정확히 한다. 화면에 보이던 사각형과 크게 다르면 화면 쪽을 믿는다.
     const r = await detectBest(c).catch(() => null);
     const diag = Math.hypot(c.width, c.height);
     let corners = live || defaultCorners(c.width, c.height);
     if (r && (!live || quadDistance(r.corners, live, diag) < 0.05)) corners = r.corners;
     else if (!live && r) corners = r.corners;
-    const blob = await toBlob(c, 0.93);
+    const blob = kept || await toBlob(c, QUALITY.shot); // 받은 사진이 JPEG 그대로면 다시 압축하지 않는다
     const shot = {
       id: store.uid(),
       docId,
@@ -556,7 +665,7 @@ async function capture(kind, extra = {}) {
     const review = kind === 'manual' && S.get('review', true);
     if (review) shot.reviewing = true;
     await store.put('shots', shot);
-    const sig = extra.sig || liveSignature(video, cam.det);
+    const sig = sig0;
     cam.shooter.captured(extra.scene || cam.prevScene, sig);
     cam.shots.push({ id: shot.id, url: URL.createObjectURL(blob), scene: extra.scene || cam.prevScene, sig });
     updateShotUi(true);
@@ -622,7 +731,7 @@ async function importFiles(files, review) {
       const c = await loadCanvas(f);
       const r = await detectBest(c);
       // 너무 커서 줄였거나 JPEG가 아니면 줄인 그림을 저장한다(모서리 좌표가 그 그림 기준이다).
-      const blob = c.scaled || f.type !== 'image/jpeg' ? await toBlob(c, 0.93) : f;
+      const blob = c.scaled || f.type !== 'image/jpeg' ? await toBlob(c, QUALITY.shot) : f;
       // 앨범 사진은 카메라 화면의 배치 선택을 거치지 않으므로 사각형 모양으로 고른다.
       // 종이를 못 찾았으면 종이가 화면을 꽉 채운 사진일 가능성이 높아 거의 전체(2% 안쪽)를 잡는다.
       const corners = r ? r.corners : defaultCorners(c.width, c.height, 0.02);
@@ -1103,6 +1212,9 @@ function openSettings() {
   $('setAutoStart').checked = S.get('autoStart', true);
   $('setSound').checked = S.get('sound', true);
   $('setDewarp').checked = S.get(DEWARP_KEY, true);
+  $('setOutline').checked = S.get(OUTLINE_KEY, true);
+  $('setPhoto').checked = S.get(PHOTO_KEY, true);
+  $('setPhoto').parentElement.hidden = typeof ImageCapture !== 'function'; // 못 쓰는 브라우저에서는 숨긴다
   $('setPdfSize').value = S.get('pdfSize', 'image');
   const ol = $('setOcrLang');
   ol.innerHTML = Object.entries(ocr.OCR_LANGS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
@@ -1137,6 +1249,9 @@ function wire() {
     S.set('autoStart', $('setAutoStart').checked);
     S.set('sound', $('setSound').checked);
     S.set(DEWARP_KEY, $('setDewarp').checked);
+    S.set(OUTLINE_KEY, $('setOutline').checked);
+    S.set(PHOTO_KEY, $('setPhoto').checked);
+    cam.outline = $('setOutline').checked;
     S.set('pdfSize', $('setPdfSize').value);
     S.set('ocrLang', $('setOcrLang').value);
   });

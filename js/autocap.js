@@ -175,6 +175,73 @@ export class QuadSmoother {
   }
 }
 
+// 카메라 화면에 그리는 종이 테두리만 안정시킨다(자동 촬영 판단은 위 QuadSmoother 값을 그대로 쓴다).
+// 같은 장면에서도 AI 모서리 검출은 검출마다 흔들린다. 실사진 8장에 잡음·1px 안쪽 이동을 넣어 30번씩 검출해 보니
+// 모서리 표준편차가 대각선의 0.07~3.6%였고, 두 후보 사각형을 오가거나(20·09번) 절반은 못 찾는(12번) 사진도 있었다.
+// 그대로 그리면 테두리가 0.1초마다 들썩이고 깜박였다(사용자: "연한 파란 사각형이 자꾸 움직여 정신사납다").
+//  - 최근 검출 keep개(maxAgeMs 안)를 모서리 좌표별 중앙값으로 묶는다. 시간 창(0.9초)으로 묶으면 검출이 드문 사진(12번)에서
+//    한두 개만 남아 소용이 없었다. 두 후보를 오가는 경우에도 많은 쪽에 머문다.
+//  - 중앙값이 지금 그리는 목표에서 dead(대각선 비율) 넘게 벗어날 때만 목표를 옮긴다.
+//  - 책을 크게 옮기면(목표에서 jump 넘게, 서로는 confirm 안쪽인 검출이 두 번 연달아) 옛 검출을 버리고 바로 따라간다.
+//  - 그리는 사각형은 목표로 tauMs 시정수로 미끄러지듯 따라간다(뚝뚝 끊기지 않게).
+//  - holdMs 동안 못 찾아도 그대로 두고, 그 뒤 fadeMs에 걸쳐 흐리게 사라진다.
+export const OVERLAY = { keep: 7, maxAgeMs: 2500, dead: 0.015, jump: 0.08, confirm: 0.025, holdMs: 1500, tauMs: 110, fadeMs: 220 };
+
+// 짝수 개면 가운데 둘의 평균 대신 아래쪽 값을 쓴다(두 후보가 반반일 때 그 사이 엉뚱한 곳으로 옮기지 않게).
+function medianOf(v) {
+  const s = v.slice().sort((a, b) => a - b);
+  return s[(s.length - 1) >> 1];
+}
+
+export function medianQuad(qs) {
+  const o = {};
+  for (const k of CORNERS) o[k] = { x: medianOf(qs.map(q => q[k].x)), y: medianOf(qs.map(q => q[k].y)) };
+  return o;
+}
+
+export class OverlayStabilizer {
+  constructor(opts = {}) {
+    this.o = { ...OVERLAY, ...opts };
+    this.reset();
+  }
+  reset() { this.hist = []; this.target = null; this.shown = null; this.alpha = 0; this.lastT = null; this.seen = -Infinity; }
+  // 검출할 때마다 부른다(못 찾았으면 raw = null).
+  push(raw, t, diag) {
+    const o = this.o;
+    if (raw) { this.hist.push({ t, q: raw }); this.seen = t; }
+    this.hist = this.hist.filter(h => t - h.t <= o.maxAgeMs).slice(-o.keep);
+    if (!raw || !this.hist.length) return;
+    const n = this.hist.length;
+    if (this.target && n >= 2) {
+      const a = this.hist[n - 1].q, b = this.hist[n - 2].q;
+      if (quadDistance(a, b, diag) < o.confirm && quadDistance(a, this.target, diag) > o.jump && quadDistance(b, this.target, diag) > o.jump) this.hist = this.hist.slice(-2);
+    }
+    const med = medianQuad(this.hist.map(h => h.q));
+    if (!this.target || quadDistance(med, this.target, diag) > this.o.dead) this.target = med;
+  }
+  // 그릴 때마다 부른다. busy가 참이면 움직이거나 흐려지는 중이라 다음 화면도 그려야 한다.
+  frame(t, diag) {
+    const dt = this.lastT === null ? 0 : Math.max(0, Math.min(250, t - this.lastT));
+    this.lastT = t;
+    const live = !!this.target && t - this.seen <= this.o.holdMs;
+    if (live && (!this.shown || this.alpha === 0)) this.shown = this.target; // 처음 나타날 때는 날아오지 않고 제자리에서 나타난다
+    const step = dt / this.o.fadeMs;
+    this.alpha = live ? Math.min(1, this.alpha + step) : Math.max(0, this.alpha - step);
+    if (!live && this.alpha === 0) {
+      this.target = this.shown = null;
+      this.hist = [];
+      return { quad: null, alpha: 0, busy: false };
+    }
+    let moving = false;
+    if (live && this.shown !== this.target) {
+      this.shown = lerpQuad(this.shown, this.target, 1 - Math.exp(-dt / this.o.tauMs));
+      if (quadDistance(this.shown, this.target, diag) < 0.0008) this.shown = this.target;
+      else moving = true;
+    }
+    return { quad: this.shown, alpha: this.alpha, busy: moving || (this.alpha > 0 && this.alpha < 1) };
+  }
+}
+
 export const AUTO_SHOT = {
   stableMs: 650, // 이만큼 멈춰 있어야 찍는다
   still: 0.022, // 손떨림을 뺀 장면 변화(alignedDiff.aligned)가 이 아래면 멈춘 것
